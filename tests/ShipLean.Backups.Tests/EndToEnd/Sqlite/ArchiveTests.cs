@@ -63,9 +63,8 @@ public sealed class ArchiveTests : SqliteEndToEndFixture
     [TestCase("delete")]
     public async Task Archive_WhenAWriterIsBusy_ShouldStillBeConsistent(string journalMode)
     {
-        await using var app = await NotesApp.StartAsync(Root, Destination, NotesApp.InArchive);
-        (await app.Database.QueryAsync(journalMode == "wal" ? "PRAGMA journal_mode = wal" : "PRAGMA journal_mode = delete"))
-            .ShouldBe([journalMode]);
+        await using var app = await NotesApp.StartAsync(Root, Destination, NotesApp.InArchive, writeAheadLog: journalMode == "wal");
+        (await app.Database.QueryAsync("PRAGMA journal_mode")).ShouldBe([journalMode]);
         // Large enough that the copy takes a while. Every transaction adds one row to each of two tables far apart in the file.
         await app.Database.ExecuteAsync("CREATE TABLE debits (id INTEGER PRIMARY KEY, amount INTEGER NOT NULL)");
         await app.Database.ExecuteAsync("CREATE TABLE ballast (bytes BLOB NOT NULL)");

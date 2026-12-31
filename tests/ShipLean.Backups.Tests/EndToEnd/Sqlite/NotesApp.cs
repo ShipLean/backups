@@ -34,14 +34,14 @@ public sealed class NotesApp : IAsyncDisposable
     public static BackupFileRules PerFile { get; } =
         new(FileCopyMode.OneObjectPerFile, versioned: true, newPassphrase: NewPassphraseRule.KeepOldCopies);
 
-    public static async Task<NotesApp> StartAsync(string root, string destination, BackupFileRules rules)
+    public static async Task<NotesApp> StartAsync(string root, string destination, BackupFileRules rules, bool writeAheadLog = true)
     {
         var folders = new NotesFolders(Path.Combine(root, "data"));
         var temp = Path.Combine(root, "temp");
         Directory.CreateDirectory(folders.Files);
         Directory.CreateDirectory(temp);
         var database = new NotesDatabase(folders.Database);
-        await database.CreateAsync();
+        await database.CreateAsync(writeAheadLog);
 
         var builder = Host.CreateEmptyApplicationBuilder(new HostApplicationBuilderSettings());
         builder.Configuration.AddInMemoryCollection([new(Temp, temp)]);
