@@ -9,13 +9,8 @@ permissions:
   contents: read
 
 jobs:
-  publish:
+  pack:
     runs-on: ubuntu-latest
-    # nuget.org trusted publishing: GitHub proves who is publishing, so no key is stored. The login and the push stay in
-    # this file's own job: nuget.org refuses a login from a reusable workflow.
-    permissions:
-      contents: read
-      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -34,6 +29,28 @@ jobs:
       - run: bash tests/run.sh
       - name: Pack with the tag's version
         run: dotnet pack Backups.slnx -c Release -o artifacts -p:Version="${GITHUB_REF_NAME#v}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: artifacts/*nupkg
+          if-no-files-found: error
+
+  # nuget.org trusted publishing: GitHub proves who is publishing, so no key is stored. The login and the push stay in
+  # this file's own job: nuget.org refuses a login from a reusable workflow. Only this job may ask for the token, and it
+  # runs none of the repository's code.
+  publish:
+    needs: pack
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: artifacts
       # The key lasts an hour, so it is asked for just before the push.
       - uses: NuGet/login@v1
         id: login

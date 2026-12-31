@@ -46,7 +46,7 @@ jobs:
         with:
           name: packages
           path: ${{ runner.temp }}/packages
-      - name: Install into an empty console project and build it
+      - name: Install into an empty console project and build a call to it
         env:
           VERSION: 0.0.0-ci.${{ github.run_number }}
         run: |
@@ -71,4 +71,13 @@ jobs:
           XML
           dotnet add package ShipLean.Backups --version "$VERSION"
           dotnet add package ShipLean.Backups.Testing --version "$VERSION"
+          dotnet add package Microsoft.Extensions.DependencyInjection
+          # Calls the package, so that a package without its assembly fails here.
+          cat > Program.cs <<CS
+          using Microsoft.Extensions.DependencyInjection;
+          using ShipLean.Backups;
+
+          var builder = new ServiceCollection().AddBackups(new BackupsOptions("consumer", "Consumer", "CONSUMER_BACKUP_"));
+          Console.WriteLine(builder.Options.Product);
+          CS
           dotnet build -c Release
