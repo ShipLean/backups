@@ -14,7 +14,7 @@ public interface IBackupRunStore
     Task<int> CloseAbandonedAsync(IReadOnlyList<Guid> ids, string error, DateTimeOffset now, CancellationToken cancellationToken);
 
     // Null when the row was added. OccurrenceTaken when a Scheduled run's ScheduledFor already has a row, Busy when another
-    // row is Running. One statement checks and adds.
+    // row is Running; OccurrenceTaken when both apply. One statement checks and adds.
     Task<BackupRefusal?> TryAddRunningAsync(BackupRun run, CancellationToken cancellationToken);
 
     // Called once the database object is uploaded and before files are copied. False when the row is no longer Running.
@@ -28,10 +28,10 @@ public interface IBackupRunStore
 
     // Among this destination's Succeeded and Failed rows that have a DatabaseObjectKey and no PrunedAt, sets PrunedAt on
     // all but the newest keepCount (by StartedAt, then Id) and returns those it set. The newest Succeeded row is never
-    // claimed, even when it is not among them: it is the last backup known to be complete. keepCount is at least 1.
+    // claimed, even when it is not among them: it is the last backup known to be complete. The package never passes a keepCount below 1.
     Task<IReadOnlyList<BackupRun>> ClaimPruneAsync(string destinationId, int keepCount, DateTimeOffset now, CancellationToken cancellationToken);
 
-    // Newest first, without Skipped rows.
+    // Newest first, without Skipped rows. Newest is by StartedAt, then Id, here and in LastSuccessAsync.
     Task<IReadOnlyList<BackupRun>> RecentAsync(int count, CancellationToken cancellationToken);
     Task<BackupRun?> LastSuccessAsync(CancellationToken cancellationToken);
     Task<DateTimeOffset?> LatestOccurrenceAsync(CancellationToken cancellationToken);
