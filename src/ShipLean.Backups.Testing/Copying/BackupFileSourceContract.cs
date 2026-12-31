@@ -191,6 +191,32 @@ public abstract partial class BackupFileSourceContract
         string.CompareOrdinal(old, version).ShouldBeLessThan(0);
     }
 
+    // As in a run: each file is opened before the next one is listed.
+    [Test]
+    public async Task Open_WhenTheListIsStillBeingRead_ShouldGiveEveryFile()
+    {
+        string[] keys = [NewKey(), NewKey(), NewKey()];
+        foreach (var key in keys)
+        {
+            await AddAsync(key, Bytes(key), ContentType);
+        }
+
+        var opened = new Dictionary<string, string>();
+        await foreach (var file in Source.ListAsync(CancellationToken.None))
+        {
+            var content = await Source.OpenAsync(file.Key, CancellationToken.None);
+            content.ShouldNotBeNull();
+            await using var stream = content.Content;
+            using var reader = new StreamReader(stream);
+            opened[file.Key] = await reader.ReadToEndAsync();
+        }
+
+        foreach (var key in keys)
+        {
+            opened.ShouldContainKeyAndValue(key, key);
+        }
+    }
+
     [Test]
     public async Task Open_WhenTheKeyIsNotThere_ShouldBeNull()
     {
