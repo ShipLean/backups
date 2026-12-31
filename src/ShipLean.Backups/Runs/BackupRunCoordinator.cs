@@ -4,8 +4,6 @@ namespace ShipLean.Backups.Runs;
 
 public sealed class BackupRunCoordinator(IBackupRunStore store, IBackupLock backupLock, TimeProvider clock) : IBackupRunCoordinator
 {
-    private const string AbandonedError = "Abandoned: the instance running it stopped.";
-
     private static readonly string Host = Dns.GetHostName();
 
     public async Task<BackupBeginResult> BeginAsync(BackupBeginRequest request, BackupConfig snapshot, CancellationToken cancellationToken)
@@ -23,7 +21,7 @@ public sealed class BackupRunCoordinator(IBackupRunStore store, IBackupLock back
         try
         {
             var now = clock.GetUtcNow();
-            await store.CloseAbandonedAsync(running, AbandonedError, now, cancellationToken);
+            await store.CloseAbandonedAsync(running, AbandonedRuns.Error, now, cancellationToken);
             var run = request.Queued is { } queued ? Start(queued, snapshot, now) : New(request, snapshot, now);
             var refusal = request.Queued is null
                 ? await store.TryAddRunningAsync(run, cancellationToken)

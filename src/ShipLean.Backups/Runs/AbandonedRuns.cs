@@ -5,7 +5,7 @@ namespace ShipLean.Backups.Runs;
 // so a row is closed only after two looks in a row saw it Running with the lock free. One caller at a time.
 public sealed class AbandonedRuns(IBackupRunStore store, IBackupLock backupLock, TimeProvider clock)
 {
-    // The coordinator's text for the same thing.
+    // The coordinator closes such rows with it too.
     public const string Error = "Abandoned: the instance running it stopped.";
 
     private HashSet<Guid> _suspects = [];
