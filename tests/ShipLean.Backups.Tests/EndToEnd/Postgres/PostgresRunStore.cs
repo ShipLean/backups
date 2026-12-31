@@ -2,7 +2,8 @@ using Npgsql;
 
 namespace ShipLean.Backups.Tests.EndToEnd.Postgres;
 
-// The run log an app keeps in its own Postgres database: one table, one statement for each method.
+// The run log an app keeps in its own Postgres database: one table, and one statement for each change. A refused start is
+// followed by a read that says why.
 public class PostgresRunStore(NpgsqlDataSource database) : IQueuedBackupRunStore
 {
     // The indexes hold the rules. Which of them Postgres reports when an insert breaks two is not fixed.
