@@ -46,11 +46,7 @@ public sealed class InMemoryBackupRunStore : IQueuedBackupRunStore
 
     public Task<BackupRefusal?> TryAddRunningAsync(BackupRun run, CancellationToken cancellationToken)
     {
-        if (run.State != BackupRunState.Running)
-        {
-            throw new ArgumentException("The row to add must be Running.", nameof(run));
-        }
-
+        Require(run, BackupRunState.Running, needsOccurrence: run.Trigger == BackupTriggerKind.Scheduled);
         return Do<BackupRefusal?>(nameof(TryAddRunningAsync), cancellationToken, () =>
         {
             if (run.Trigger == BackupTriggerKind.Scheduled && HasOccurrence(run.ScheduledFor))
@@ -115,12 +111,18 @@ public sealed class InMemoryBackupRunStore : IQueuedBackupRunStore
     public Task<DateTimeOffset?> LatestOccurrenceAsync(CancellationToken cancellationToken) =>
         Do(nameof(LatestOccurrenceAsync), cancellationToken, () => _rows.Values.Max(r => r.ScheduledFor));
 
-    public Task RecordSkippedAsync(BackupRun skipped, CancellationToken cancellationToken) =>
-        Do(nameof(RecordSkippedAsync), cancellationToken, () => !HasOccurrence(skipped.ScheduledFor) && _rows.TryAdd(skipped.Id, skipped));
+    public Task RecordSkippedAsync(BackupRun skipped, CancellationToken cancellationToken)
+    {
+        Require(skipped, BackupRunState.Skipped, needsOccurrence: true);
+        return Do(nameof(RecordSkippedAsync), cancellationToken, () => !HasOccurrence(skipped.ScheduledFor) && _rows.TryAdd(skipped.Id, skipped));
+    }
 
-    public Task<bool> TryAddQueuedAsync(BackupRun run, CancellationToken cancellationToken) =>
-        Do(nameof(TryAddQueuedAsync), cancellationToken, () =>
+    public Task<bool> TryAddQueuedAsync(BackupRun run, CancellationToken cancellationToken)
+    {
+        Require(run, BackupRunState.Queued);
+        return Do(nameof(TryAddQueuedAsync), cancellationToken, () =>
             !Any(BackupRunState.Queued) && !Any(BackupRunState.Running) && _rows.TryAdd(run.Id, run));
+    }
 
     public Task<BackupRun?> NextQueuedAsync(CancellationToken cancellationToken) =>
         Do(nameof(NextQueuedAsync), cancellationToken, () =>
@@ -130,9 +132,26 @@ public sealed class InMemoryBackupRunStore : IQueuedBackupRunStore
         Do(nameof(FailQueuedAsync), cancellationToken, () =>
             Change(id, BackupRunState.Queued, r => r with { State = BackupRunState.Failed, Error = error, FinishedAt = now }));
 
-    public Task<bool> TryStartQueuedAsync(BackupRun running, CancellationToken cancellationToken) =>
-        Do(nameof(TryStartQueuedAsync), cancellationToken, () =>
+    public Task<bool> TryStartQueuedAsync(BackupRun running, CancellationToken cancellationToken)
+    {
+        Require(running, BackupRunState.Running);
+        return Do(nameof(TryStartQueuedAsync), cancellationToken, () =>
             !Any(BackupRunState.Running) && Change(running.Id, BackupRunState.Queued, _ => running));
+    }
+
+    // A database would take such a row; for code under test it is always a mistake.
+    private static void Require(BackupRun run, BackupRunState state, bool needsOccurrence = false)
+    {
+        if (run.State != state)
+        {
+            throw new ArgumentException($"The row must be {state}.", nameof(run));
+        }
+
+        if (needsOccurrence && run.ScheduledFor is null)
+        {
+            throw new ArgumentException("The row must have the occurrence it was scheduled for.", nameof(run));
+        }
+    }
 
     private static IOrderedEnumerable<BackupRun> NewestFirst(IEnumerable<BackupRun> rows) =>
         rows.OrderByDescending(r => r.StartedAt).ThenByDescending(r => r.Id);

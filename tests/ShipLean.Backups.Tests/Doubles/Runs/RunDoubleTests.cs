@@ -31,11 +31,28 @@ public class RunDoubleTests
     }
 
     [Test]
-    public async Task Store_WhenTheRowToAddIsNotRunning_ShouldThrow()
+    public async Task Store_WhenTheRowIsInTheWrongState_ShouldThrow()
     {
         var store = new InMemoryBackupRunStore();
+        var queued = BackupRuns.Queued(Now);
+        await store.TryAddQueuedAsync(queued, default);
 
+        await Should.ThrowAsync<ArgumentException>(() => store.TryStartQueuedAsync(queued, default));
         await Should.ThrowAsync<ArgumentException>(() => store.TryAddRunningAsync(BackupRuns.Queued(Now), default));
+        await Should.ThrowAsync<ArgumentException>(() => store.TryAddQueuedAsync(BackupRuns.Running(Now), default));
+        await Should.ThrowAsync<ArgumentException>(() => store.RecordSkippedAsync(BackupRuns.Running(Now) with { ScheduledFor = Now }, default));
+
+        store.Rows.ShouldBe([queued]);
+    }
+
+    [Test]
+    public async Task Store_WhenAScheduledRowHasNoOccurrence_ShouldThrow()
+    {
+        var store = new InMemoryBackupRunStore();
+        var scheduled = BackupRuns.Running(Now) with { Trigger = BackupTriggerKind.Scheduled, ScheduledFor = null };
+
+        await Should.ThrowAsync<ArgumentException>(() => store.TryAddRunningAsync(scheduled, default));
+        await Should.ThrowAsync<ArgumentException>(() => store.RecordSkippedAsync(scheduled with { State = BackupRunState.Skipped }, default));
 
         store.Rows.ShouldBeEmpty();
     }
