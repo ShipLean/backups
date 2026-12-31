@@ -1,6 +1,6 @@
 # Restore guide
 
-Copy this page into your app's docs. Replace `myapp` with your app's image and product name, `MYAPP_BACKUP_` with its settings prefix `MYAPP_FILES_ROOT` with the settings of its file store, `backup_settings` and `enabled` with the table and column that switch the backup schedule on, and `1654:1654` with the user and group the app runs as. Then delete the parts your app doesn't use.
+Copy this page into your app's docs. Replace `myapp` with your app's image and product name, `MYAPP_BACKUP_` with its settings prefix, `MYAPP_FILES_ROOT` with the settings of its file store, `backup_settings` and `enabled` with the table and column that switch the backup schedule on, and `1654:1654` with the user and group the app runs as. Then delete the parts your app doesn't use.
 
 This guide gets you from a backup to a running app on a new server.
 
