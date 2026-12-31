@@ -1,3 +1,4 @@
+using System.Threading.Channels;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -61,6 +62,11 @@ public sealed class BackupWorker(BackupQueue queue, IServiceScopeFactory scopes,
             }
             catch (OperationCanceledException) when (stopping.IsCancellationRequested)
             {
+                return;
+            }
+            catch (ChannelClosedException)
+            {
+                // StopAsync closes the queue before it cancels, so an idle worker ends here.
                 return;
             }
             try

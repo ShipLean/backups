@@ -56,6 +56,7 @@ public class ScheduleRegistrationTests
     {
         services.AddSingleton<IBackupConfigReader, SettableBackupConfigReader>();
         services.AddSingleton<IBackupRunCoordinator, UnusedCoordinator>();
+        services.AddSingleton<IBackupLock, InMemoryBackupLock>();
         services.AddSingleton(typeof(ILogger<>), typeof(NullLogger<>));
         return (ServiceProvider)new DefaultServiceProviderFactory().CreateServiceProvider(services);
     }

@@ -32,6 +32,7 @@ public class QueuedBackupTests : BackupScheduleFixture
         row.StartedAt.ShouldBe(Start);
         services.ShouldNotContain(service => service.ServiceType == typeof(IHostedService));
         services.ShouldNotContain(service => service.ServiceType == typeof(BackupQueue));
+        services.ShouldNotContain(service => service.ServiceType == typeof(ShipLean.Backups.Runs.AbandonedRuns));
     }
 
     [Test]
@@ -170,7 +171,9 @@ public class QueuedBackupTests : BackupScheduleFixture
         await RequestAsync(NewInstance().Web);
         Store.ThrowOn(method, new InvalidOperationException("The store is away."));
         var worker = await PollingAsync();
-        (await worker.Clock.NextSleepAsync()).ShouldBe(QueuedBackupPoller.PollInterval);
+        await worker.Clock.NextSleepAsync();
+        // The next sleep starts only once the look that threw is over, and never if the poller died of it.
+        await NextLookAsync(worker);
         Probe.StartCount.ShouldBe(0);
         Store.Recover(method);
 

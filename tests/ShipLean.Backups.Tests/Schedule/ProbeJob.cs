@@ -37,6 +37,8 @@ public sealed class ProbeJob(JobProbe probe, InMemoryBackupRunStore store, TimeP
     public ValueTask DisposeAsync()
     {
         Dispose();
-        return ValueTask.CompletedTask;
+        return probe.ThrowOnDispose
+            ? ValueTask.FromException(new InvalidOperationException("The probe scope failed to close on purpose."))
+            : ValueTask.CompletedTask;
     }
 }

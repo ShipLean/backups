@@ -1,4 +1,6 @@
+using Microsoft.Extensions.Logging;
 using ShipLean.Backups.Schedule;
+using ShipLean.Backups.Testing.Runs;
 
 namespace ShipLean.Backups.Tests.Schedule;
 
@@ -146,6 +148,44 @@ public class BackupTriggerTests : BackupScheduleFixture
         row.State.ShouldBe(BackupRunState.Failed);
         row.Error.ShouldBe(BackupWorker.StoppedError);
         (await LockIsFreeAsync()).ShouldBeTrue();
+    }
+
+    [Test]
+    public async Task Worker_WhenTheScopeFailsToClose_ShouldStillRunTheNext()
+    {
+        var instance = await WorkingAsync();
+        Probe.ThrowOnDispose = true;
+        var first = (await RequestAsync(instance)).Run.ShouldNotBeNull();
+        (await Probe.NextEndAsync()).ShouldBe(first.Id);
+        Probe.ThrowOnDispose = false;
+
+        var second = (await RequestAsync(instance)).Run.ShouldNotBeNull();
+
+        (await Probe.NextEndAsync()).ShouldBe(second.Id);
+        Log.Lines.ShouldContain(line => line.Level == LogLevel.Error && line.Message.Contains(first.Id.ToString()));
+    }
+
+    [Test]
+    public async Task Worker_WhenStoppedWithARunNeverPickedUp_ShouldCloseItAndFreeTheLock()
+    {
+        var instance = await WorkingAsync();
+        Probe.Gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Keeps the worker busy, under a lock of its own.
+        var busy = (await new InMemoryBackupLock().TryTakeAsync(CancellationToken.None)).ShouldNotBeNull();
+        instance.Queue.TryEnqueue(new BackupRunRequest(BackupRuns.Running(Start), busy, Config())).ShouldBeTrue();
+        await Probe.NextStartAsync();
+        var waiting = BackupRuns.Running(Start);
+        await Store.TryAddRunningAsync(waiting, CancellationToken.None);
+        var held = (await Lock.TryTakeAsync(CancellationToken.None)).ShouldNotBeNull();
+        instance.Queue.TryEnqueue(new BackupRunRequest(waiting, held, Config())).ShouldBeTrue();
+
+        await StopAsync(instance);
+
+        var row = Rows().ShouldHaveSingleItem();
+        row.State.ShouldBe(BackupRunState.Failed);
+        row.Error.ShouldBe(BackupWorker.StoppedError);
+        (await LockIsFreeAsync()).ShouldBeTrue();
+        Probe.StartCount.ShouldBe(1);
     }
 
     private static Task<BackupTriggerResult> RequestAsync(ScheduleInstance instance)

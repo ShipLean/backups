@@ -1,5 +1,7 @@
 using Microsoft.Extensions.Logging;
+using ShipLean.Backups.Runs;
 using ShipLean.Backups.Schedule;
+using ShipLean.Backups.Testing.Runs;
 
 namespace ShipLean.Backups.Tests.Schedule;
 
@@ -235,6 +237,131 @@ public class BackupScheduleServiceTests : BackupScheduleFixture
 
         var (run, _) = await Probe.NextStartAsync();
         run.ScheduledFor.ShouldBe(Three);
+    }
+
+    [Test]
+    public async Task Schedule_WhenAClockWasTenYearsAhead_ShouldKeepRunningDaily()
+    {
+        var ahead = Start.AddYears(10);
+        await Store.RecordSkippedAsync(BackupRuns.Skipped(ahead, ahead), CancellationToken.None);
+        Configs.Config = Config(cron: "0 15 * * *");
+        var instance = await StartedAsync();
+        await instance.Clock.NextSleepAsync();
+
+        for (var day = 0; day < 60; day++)
+        {
+            Time.Advance(TimeSpan.FromDays(1));
+            await instance.Clock.NextSleepAsync();
+            await Probe.NextEndAsync();
+        }
+
+        Probe.StartCount.ShouldBe(60);
+        Rows().Where(r => r.State == BackupRunState.Succeeded).Select(r => r.ScheduledFor)
+            .ShouldBe(Enumerable.Range(0, 60).Select(day => (DateTimeOffset?)Three.AddDays(day)));
+        Warnings().Count.ShouldBe(1);
+    }
+
+    [Test]
+    public async Task Schedule_WhenSavedAfterTheLastOccurrence_ShouldRunNothingFromBefore()
+    {
+        var weekAgo = Start.AddDays(-7);
+        await Store.RecordSkippedAsync(BackupRuns.Skipped(weekAgo, weekAgo), CancellationToken.None);
+        var instance = await StartedAsync();
+
+        await instance.Clock.NextSleepAsync();
+
+        Probe.StartCount.ShouldBe(0);
+        Rows().ShouldHaveSingleItem();
+        Time.Advance(TimeSpan.FromHours(1));
+        var (run, _) = await Probe.NextStartAsync();
+        run.ScheduledFor.ShouldBe(Three);
+    }
+
+    [Test]
+    public async Task KilledWorker_WhenTheScheduleIsOff_ShouldLetBackUpNowThroughAfterTwoLooks()
+    {
+        Configs.Config = Config(enabled: false);
+        await Store.TryAddRunningAsync(BackupRuns.Running(Start), CancellationToken.None);
+        var web = NewInstance().Web;
+        (await web.RequestAsync(BackupTriggerKind.Manual, null, null, CancellationToken.None)).Refusal.ShouldBe(BackupRefusal.Busy);
+        var instance = await StartedAsync();
+        await instance.Clock.NextSleepAsync();
+        Rows().ShouldHaveSingleItem().State.ShouldBe(BackupRunState.Running);
+
+        await TickAsync(instance);
+
+        var row = Rows().ShouldHaveSingleItem();
+        row.State.ShouldBe(BackupRunState.Failed);
+        row.Error.ShouldBe(AbandonedRuns.Error);
+        (await LockIsFreeAsync()).ShouldBeTrue();
+        (await web.RequestAsync(BackupTriggerKind.Manual, null, null, CancellationToken.None)).Run.ShouldNotBeNull();
+    }
+
+    [Test]
+    public async Task LiveRun_WhenTheScheduleLooks_ShouldNeverBeClosed()
+    {
+        Configs.Config = Config(enabled: false);
+        await Store.TryAddRunningAsync(BackupRuns.Running(Start), CancellationToken.None);
+        var held = await HoldLockAsync();
+        var instance = await StartedAsync();
+        await instance.Clock.NextSleepAsync();
+
+        await TickAsync(instance);
+        await TickAsync(instance);
+
+        Rows().ShouldHaveSingleItem().State.ShouldBe(BackupRunState.Running);
+        await held.DisposeAsync();
+    }
+
+    [Test]
+    public async Task Run_WhenItsLockComesBackBetweenTwoLooks_ShouldBeLeftAlone()
+    {
+        Configs.Config = Config(enabled: false);
+        await Store.TryAddRunningAsync(BackupRuns.Running(Start), CancellationToken.None);
+        var instance = await StartedAsync();
+        await instance.Clock.NextSleepAsync();
+        var held = await HoldLockAsync();
+        await TickAsync(instance);
+        await held.DisposeAsync();
+
+        await TickAsync(instance);
+
+        Rows().ShouldHaveSingleItem().State.ShouldBe(BackupRunState.Running);
+        await TickAsync(instance);
+        Rows().ShouldHaveSingleItem().State.ShouldBe(BackupRunState.Failed);
+    }
+
+    [Test]
+    public async Task Run_WhenFirstSeenAtTheSecondLook_ShouldWaitForAThird()
+    {
+        Configs.Config = Config(enabled: false);
+        var first = BackupRuns.Running(Start);
+        await Store.TryAddRunningAsync(first, CancellationToken.None);
+        var instance = await StartedAsync();
+        await instance.Clock.NextSleepAsync();
+        await Store.SucceedAsync(first.Id, new BackupOutcome(0, 0, 0), Start, CancellationToken.None);
+        var second = BackupRuns.Running(Start.AddSeconds(1));
+        await Store.TryAddRunningAsync(second, CancellationToken.None);
+
+        await TickAsync(instance);
+
+        Store.Rows.Single(r => r.Id == second.Id).State.ShouldBe(BackupRunState.Running);
+        await TickAsync(instance);
+        Store.Rows.Single(r => r.Id == second.Id).State.ShouldBe(BackupRunState.Failed);
+    }
+
+    [Test]
+    public async Task Schedule_WhenTheLookForAbandonedRunsThrows_ShouldStillTick()
+    {
+        Store.ThrowOn(nameof(IBackupRunStore.RunningAsync), new InvalidOperationException("secret-in-a-message"));
+        var instance = await StartedAsync();
+
+        (await instance.Clock.NextSleepAsync()).ShouldBe(BackupScheduleService.PollInterval);
+
+        Configs.Reads.ShouldBe(1);
+        var error = Log.Lines.Where(line => line.Level == LogLevel.Error).ShouldHaveSingleItem();
+        error.Message.ShouldContain(nameof(InvalidOperationException));
+        error.Message.ShouldNotContain("secret-in-a-message");
     }
 
     private IReadOnlyList<string> Warnings() => [.. Log.Lines.Where(line => line.Level == LogLevel.Warning).Select(line => line.Message)];

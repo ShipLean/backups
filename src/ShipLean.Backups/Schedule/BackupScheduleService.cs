@@ -1,6 +1,7 @@
 using System.Net;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using ShipLean.Backups.Runs;
 
 namespace ShipLean.Backups.Schedule;
 
@@ -11,11 +12,15 @@ namespace ShipLean.Backups.Schedule;
 // process. Busy (another run holds the lock) retries the same occurrence every 5 minutes until the next one has come; it is
 // then recorded as skipped, which moves the cursor on every instance. OccurrenceTaken (another instance has it) moves on.
 // Otherwise it sleeps until the next occurrence, and at most a minute, so a save is noticed within a minute.
+// A cursor later than now was recorded by a clock that was ahead. The schedule then counts from when it noticed, in memory,
+// since waiting for that date would stop backups without a word.
+// Every tick, also with the schedule off, first looks for runs whose process is gone (AbandonedRuns).
 // Test hosts remove it, so no test runs a backup it didn't ask for.
 public sealed class BackupScheduleService(
     IBackupConfigReader configs,
     IBackupRunStore store,
     InProcessBackupTrigger trigger,
+    AbandonedRuns abandoned,
     IBackupCron cron,
     TimeProvider clock,
     ILogger<BackupScheduleService> logger) : IHostedService
@@ -29,6 +34,8 @@ public sealed class BackupScheduleService(
     private Task _loop = Task.CompletedTask;
     // The settings whose cron was already reported as never coming.
     private (DateTimeOffset UpdatedAt, string Cron)? _warned;
+    // Set while the cursor is ahead of the clock: what the schedule counts from instead.
+    private DateTimeOffset? _countFrom;
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
@@ -62,6 +69,18 @@ public sealed class BackupScheduleService(
         while (!stopping.IsCancellationRequested)
         {
             TimeSpan wait;
+            try
+            {
+                await abandoned.LookAsync(stopping);
+            }
+            catch (OperationCanceledException) when (stopping.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception failed)
+            {
+                ReportLook(failed);
+            }
             try
             {
                 wait = await TickAsync(stopping);
@@ -98,7 +117,7 @@ public sealed class BackupScheduleService(
         while (true)
         {
             var now = clock.GetUtcNow();
-            var cursor = await store.LatestOccurrenceAsync(stopping) is { } latest && latest > config.UpdatedAt ? latest : config.UpdatedAt;
+            var cursor = Cursor(await store.LatestOccurrenceAsync(stopping), config.UpdatedAt, now);
             if (cron.Next(config.Cron, cursor) is not { } due)
             {
                 WarnNeverDue(config);
@@ -124,6 +143,7 @@ public sealed class BackupScheduleService(
                 }
                 skippedLast = skipped;
                 await store.RecordSkippedAsync(Skipped(skipped, now), stopping);
+                MoveOn(skipped);
                 logger.LogWarning("Scheduled backups from {Due:O} to {Skipped:O} were skipped: another backup held the lock, or no instance was running", due, skipped);
                 continue;
             }
@@ -132,9 +152,11 @@ public sealed class BackupScheduleService(
             switch (result.Refusal)
             {
                 case null:
+                    MoveOn(due);
                     logger.LogInformation("Scheduled backup {RunId} for {Due:O} started", result.Run?.Id, due);
                     break;
                 case BackupRefusal.OccurrenceTaken:
+                    MoveOn(due);
                     break;
                 case BackupRefusal.NotConfigured or BackupRefusal.Stopping:
                     // The settings went away since this tick read them, or the host is stopping.
@@ -144,6 +166,34 @@ public sealed class BackupScheduleService(
                 default:
                     throw new InvalidOperationException($"Unknown backup refusal {result.Refusal}.");
             }
+        }
+    }
+
+    // The later of the last occurrence recorded and the last save. A minute of difference between instances' clocks is
+    // normal and is left as it is.
+    private DateTimeOffset Cursor(DateTimeOffset? latest, DateTimeOffset savedAt, DateTimeOffset now)
+    {
+        var recorded = latest is { } occurrence && occurrence > savedAt ? occurrence : savedAt;
+        var limit = now + PollInterval;
+        if (recorded <= limit)
+        {
+            _countFrom = null;
+            return recorded;
+        }
+        if (_countFrom is null)
+        {
+            _countFrom = now;
+            logger.LogWarning("A backup or a save is recorded at {Recorded:O}, later than now: a clock was ahead. The schedule counts from now", recorded);
+        }
+        // A save made with the clock right still wins.
+        return savedAt <= limit && savedAt > _countFrom.Value ? savedAt : _countFrom.Value;
+    }
+
+    private void MoveOn(DateTimeOffset handled)
+    {
+        if (_countFrom is not null)
+        {
+            _countFrom = handled;
         }
     }
 
@@ -177,4 +227,6 @@ public sealed class BackupScheduleService(
 
     // The type name only: the message of an exception the package doesn't know may hold a secret.
     private void Report(Exception failed) => logger.LogError("The backup schedule failed ({Error}); it tries again in a minute", failed.GetType().Name);
+
+    private void ReportLook(Exception failed) => logger.LogError("Could not look for abandoned backup runs ({Error})", failed.GetType().Name);
 }

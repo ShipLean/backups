@@ -17,6 +17,9 @@ public sealed class JobProbe
 
     public bool Throw { get; set; }
 
+    // Makes the job, and with it the worker's scope, throw on disposal.
+    public bool ThrowOnDispose { get; set; }
+
     public int StartCount => Volatile.Read(ref _startCount);
 
     public void Started(BackupRun run, BackupConfig snapshot)

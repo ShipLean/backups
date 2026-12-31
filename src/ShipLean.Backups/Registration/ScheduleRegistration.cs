@@ -1,4 +1,5 @@
 using Microsoft.Extensions.DependencyInjection;
+using ShipLean.Backups.Runs;
 using ShipLean.Backups.Schedule;
 
 namespace ShipLean.Backups.Registration;
@@ -35,6 +36,7 @@ internal static class ScheduleRegistration
     {
         services.AddSingleton<BackupQueue>();
         services.AddSingleton<InProcessBackupTrigger>();
+        services.AddSingleton<AbandonedRuns>();
         services.AddHostedService<BackupWorker>();
     }
 }
