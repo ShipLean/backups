@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Data.Common;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
@@ -23,14 +24,15 @@ public static class TestServers
 
     private static readonly Lazy<Task<string>> Postgres = new(StartPostgresAsync);
     private static readonly Lazy<Task<S3Server>> S3 = new(StartS3Async);
+    private static readonly ConcurrentBag<string> Databases = [];
     private static readonly Lazy<string> PgTools = new(AddPgToolsToPath);
 
     // The folder of the pg_dump and pg_restore wrappers. Reading it also puts that folder first on this process's PATH,
     // unless a pg_dump 18 is there already.
     public static string PgToolsPath => PgTools.Value;
 
-    // A new, empty database, as its connection string.
-    public static async Task<string> NewDatabaseAsync()
+    // A new, empty database, as its connection string. Settings is what follows its name in CREATE DATABASE.
+    public static async Task<string> NewDatabaseAsync(string settings = "")
     {
         var server = new NpgsqlConnectionStringBuilder(await Postgres.Value);
         var database = $"backups_test_{Guid.NewGuid():N}";
@@ -38,12 +40,31 @@ public static class TestServers
         {
             await connection.OpenAsync();
             await using var command = connection.CreateCommand();
-            command.CommandText = new NpgsqlCommandBuilder().QuoteIdentifier(database).Insert(0, "CREATE DATABASE ");
+            command.CommandText = $"CREATE DATABASE {database} {settings}";
             await command.ExecuteNonQueryAsync();
         }
 
+        Databases.Add(database);
         server.Database = database;
         return server.ConnectionString;
+    }
+
+    // Drops the databases this process made: the server is reused, and each one left behind takes memory and disk of it.
+    public static async Task DropDatabasesAsync()
+    {
+        if (Databases.IsEmpty)
+        {
+            return;
+        }
+
+        await using var connection = new NpgsqlConnection(await Postgres.Value);
+        await connection.OpenAsync();
+        while (Databases.TryTake(out var database))
+        {
+            await using var command = connection.CreateCommand();
+            command.CommandText = $"DROP DATABASE IF EXISTS {database} WITH (FORCE)";
+            await command.ExecuteNonQueryAsync();
+        }
     }
 
     // A new, empty bucket, as a destination that keeps its objects under prefix.
@@ -75,8 +96,10 @@ public static class TestServers
         var container = new PostgreSqlBuilder(PostgresImage)
             .WithUsername("backups")
             .WithPassword("backups-secret")
-            // Every test process on the machine connects to this one server.
-            .WithCommand("-c", "max_connections=500")
+            // Every test process on the machine connects to this one server, which outgrows Docker's 64 MB of shared
+            // memory. Nothing in it has to survive a crash.
+            .WithCommand("-c", "max_connections=500", "-c", "fsync=off")
+            .WithCreateParameterModifier(parameters => (parameters.HostConfig ??= new()).ShmSize = 1L << 30)
             .WithReuse(true)
             .WithLabel(Label, "postgres-18")
             .Build();
