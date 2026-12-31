@@ -30,7 +30,16 @@ public sealed class NotesDatabase(string path)
         return connection;
     }
 
-    public Task CreateAsync() => ExecuteAsync(Schema);
+    // Before the app starts: SQLite leaves write-ahead logging only while no other connection has the file open.
+    public async Task CreateAsync(bool writeAheadLog = true)
+    {
+        await ExecuteAsync(Schema);
+        if (!writeAheadLog)
+        {
+            Close();
+            await ExecuteAsync("PRAGMA journal_mode = delete");
+        }
+    }
 
     public async Task ExecuteAsync(string sql, params (string Name, object Value)[] values)
     {
