@@ -1,4 +1,5 @@
 using Microsoft.Data.Sqlite;
+using SQLitePCL;
 
 namespace ShipLean.Backups;
 
@@ -9,9 +10,15 @@ namespace ShipLean.Backups;
 // its owner can read, in <SettingsPrefix>TEMP, and it is deleted with anything SQLite put beside it, also when the copy
 // fails or is cancelled. A killed process leaves it for BackupTempFiles.SweepOld.
 //
-// Disk space, as a multiple of the database's size: the temporary folder needs 1, and up to 2 with excluded rows, for
-// the copy and its rollback journal. Excluded rows also need 1 in SQLite's own temporary folder (SQLITE_TMPDIR, TMPDIR
-// or /var/tmp), where VACUUM writes a plain copy that has no name there.
+// A plain VACUUM may give the rows new rowids, which a full-text index over a table points at, so the copy is only made
+// with VACUUM INTO: once from the live database and, after excluded rows are deleted, once more to drop their bytes.
+// SQLite keeps rowids in VACUUM INTO from 3.28.0 on but doesn't document it, so an older library is refused and the
+// second copy's rowids are compared with the first's. The first can't be compared with the live database while the app
+// writes: VACUUM INTO can't run in a transaction that could have read the same state.
+//
+// Disk space, as a multiple of the database's size, all of it in <SettingsPrefix>TEMP: 1, or 2 with excluded rows (the
+// first copy, then its rollback journal or the second copy). Nothing goes to SQLite's own temporary folder: what it
+// would put there is held in memory, at most about the size of the full-text indexes that excluded rows rebuild.
 internal sealed class SqliteBackupDatabase(
     string connectionString, SqliteCopyOptions options, BackupTempFiles tempFiles, TimeProvider clock) : IBackupDatabase
 {
@@ -24,21 +31,21 @@ internal sealed class SqliteBackupDatabase(
         var folder = "";
         try
         {
-            await using var temporary = tempFiles.CreatePath();
-            folder = Path.GetDirectoryName(temporary.Name)!;
+            await using var first = tempFiles.CreatePath();
+            folder = Path.GetDirectoryName(first.Name)!;
+            await using var second = options.ExcludeRowsOf.Count > 0 ? tempFiles.CreatePath() : null;
+            var result = second ?? first;
             try
             {
                 // SQLite works on the calling thread, so it gets one of its own to wait on.
-                await Task.Run(() => Prepare(temporary.Name, cancellationToken), cancellationToken);
-                await temporary.CopyToAsync(output, cancellationToken);
+                await Task.Run(() => Prepare(first.Name, second?.Name, cancellationToken), cancellationToken);
+                await result.CopyToAsync(output, cancellationToken);
             }
             finally
             {
-                // Before the file itself goes, so that the sweep still finds them if this is cut short.
-                foreach (var sidecar in Sidecars)
-                {
-                    File.Delete(temporary.Name + sidecar);
-                }
+                // Before the files themselves go, so that the sweep still finds them if this is cut short.
+                DeleteSidecars(first.Name);
+                DeleteSidecars(result.Name);
             }
         }
         catch (SqliteException) when (cancellationToken.IsCancellationRequested)
@@ -56,12 +63,22 @@ internal sealed class SqliteBackupDatabase(
         }
     }
 
-    private void Prepare(string path, CancellationToken cancellationToken)
+    private static void DeleteSidecars(string path)
     {
+        foreach (var sidecar in Sidecars)
+        {
+            File.Delete(path + sidecar);
+        }
+    }
+
+    // second is where the copy goes once excluded rows are gone from first, and null when no rows are excluded.
+    private void Prepare(string first, string? second, CancellationToken cancellationToken)
+    {
+        SqliteLibrary.Require(raw.sqlite3_libversion_number());
         var live = LiveConnectionString();
         try
         {
-            CopyLive(live, path, cancellationToken);
+            CopyLive(live, first, cancellationToken);
         }
         catch (InvalidOperationException exception)
         {
@@ -69,21 +86,42 @@ internal sealed class SqliteBackupDatabase(
             throw new DatabaseCopyException($"The database could not be opened: {exception.Message}", exception);
         }
 
+        if (second is null)
+        {
+            using var copy = OpenCopy(first, live.Password, cancellationToken);
+            Check(copy);
+            return;
+        }
+
+        IReadOnlyDictionary<string, string> rowids;
+        using (var copy = OpenCopy(first, live.Password, cancellationToken))
+        {
+            SqliteExcludedRows.Remove(copy, options.ExcludeRowsOf);
+            rowids = SqliteRowids.Read(copy);
+            copy.Run("VACUUM INTO $value", second);
+        }
+
+        using var compacted = OpenCopy(second, live.Password, cancellationToken);
+        SqliteRowids.Require(rowids, SqliteRowids.Read(compacted));
+        Check(compacted);
+    }
+
+    private SqliteSession OpenCopy(string path, string password, CancellationToken cancellationToken)
+    {
         var copy = new SqliteConnectionStringBuilder
         {
             DataSource = path,
             Mode = SqliteOpenMode.ReadWrite,
-            Password = live.Password,
+            Password = password,
             ForeignKeys = false,
             Pooling = false,
         };
-        using var session = SqliteSession.Open(copy.ConnectionString, clock, cancellationToken);
-        if (options.ExcludeRowsOf.Count > 0)
-        {
-            SqliteExcludedRows.Remove(session, options.ExcludeRowsOf);
-        }
+        return SqliteSession.Open(copy.ConnectionString, clock, cancellationToken);
+    }
 
-        var check = session.Text("PRAGMA quick_check(1)");
+    private static void Check(SqliteSession copy)
+    {
+        var check = copy.Text("PRAGMA quick_check(1)");
         if (check != "ok")
         {
             throw new DatabaseCopyException($"The copy of the database did not pass SQLite's check: {check}");

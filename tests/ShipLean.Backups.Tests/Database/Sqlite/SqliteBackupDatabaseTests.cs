@@ -151,7 +151,7 @@ public class SqliteBackupDatabaseTests
     public async Task Copy_WhenRunning_ShouldKeepTheTemporaryFileOwnerOnly()
     {
         using var app = Open(live);
-        Run(app, "CREATE TABLE notes(t); CREATE TABLE other(t); INSERT INTO notes VALUES('a'); BEGIN EXCLUSIVE");
+        Run(app, "CREATE TABLE notes(t); INSERT INTO notes VALUES('a'); BEGIN EXCLUSIVE");
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         using var watcher = new FileSystemWatcher(temp);
         var created = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -160,7 +160,7 @@ public class SqliteBackupDatabaseTests
         var seen = new List<(string Name, UnixFileMode Mode)>();
         using var output = new ProbeStream(() => seen.AddRange(TempFiles()));
 
-        var copying = Database("other").CopyAsync(output, timeout.Token);
+        var copying = Database().CopyAsync(output, timeout.Token);
         await using var registration = timeout.Token.Register(() => created.TrySetCanceled());
         var path = await created.Task;
         var whileCopying = Mode(path);
@@ -326,6 +326,155 @@ public class SqliteBackupDatabaseTests
         Rows(copy, "SELECT rowid FROM bare ORDER BY rowid").ShouldBe(["2", "3", "900"]);
         Rows(copy, "SELECT rowid FROM indexed ORDER BY rowid").ShouldBe(["2", "900"]);
         Rows(copy, "SELECT t FROM search WHERE search MATCH 'beta'").ShouldBe(["beta"]);
+    }
+
+    [Test]
+    public async Task Copy_WhenAnUnrelatedTableIsExcluded_ShouldKeepRowidsAndSearch()
+    {
+        using var app = Open(live);
+        Run(app, """
+            CREATE TABLE notes(t);
+            INSERT INTO notes(rowid, t) VALUES(2, 'beta'), (3, 'gamma');
+            CREATE VIRTUAL TABLE search USING fts5(t, content='notes');
+            INSERT INTO search(search) VALUES('rebuild');
+            CREATE TABLE sessions(t);
+            INSERT INTO sessions VALUES('s');
+            """);
+
+        var copy = await CopyAsync("sessions");
+
+        Rows(copy, "SELECT rowid FROM notes ORDER BY rowid").ShouldBe(["2", "3"]);
+        Rows(copy, "SELECT t FROM search WHERE search MATCH 'beta'").ShouldBe(["beta"]);
+    }
+
+    [Test]
+    public async Task Copy_WhenRowsExcluded_ShouldKeepBothTemporaryFilesOwnerOnlyAndLeaveNeither()
+    {
+        using var app = Open(live);
+        Run(app, "CREATE TABLE notes(t); INSERT INTO notes VALUES('a'); CREATE TABLE sessions(t)");
+        var seen = new List<(string Name, UnixFileMode Mode)>();
+        using var output = new ProbeStream(() =>
+        {
+            seen.AddRange(TempFiles());
+            foreach (var path in Directory.GetFiles(temp))
+            {
+                File.WriteAllText(path + "-journal", Marker);
+            }
+
+            throw new IOException("the disk went away");
+        });
+
+        await Should.ThrowAsync<DatabaseCopyException>(() => Database("sessions").CopyAsync(output, CancellationToken.None));
+
+        seen.Select(file => file.Mode).ShouldBe([OwnerOnly, OwnerOnly]);
+        TempFiles().ShouldBeEmpty();
+    }
+
+    [Test]
+    public async Task Copy_WhenRowsExcluded_ShouldPutNothingInSqlitesTemporaryFolder()
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(root, "sqlite-temp")).FullName;
+        using var app = Open(live);
+        Run(app, """
+            CREATE TABLE kept(t);
+            CREATE TABLE gone(id INTEGER PRIMARY KEY, t);
+            CREATE VIRTUAL TABLE own USING fts5(t);
+            CREATE VIRTUAL TABLE outside USING fts5(t, content='gone', content_rowid='id');
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 8000)
+              INSERT INTO kept SELECT hex(randomblob(500)) FROM n;
+            INSERT INTO gone(t) SELECT t FROM kept;
+            INSERT INTO own SELECT t FROM kept;
+            INSERT INTO outside(outside) VALUES('rebuild');
+            """);
+        var twin = Path.Combine(root, "twin.db");
+        Run(app, $"VACUUM INTO '{twin}'");
+        var names = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var sentinels = System.Threading.Channels.Channel.CreateUnbounded<string>();
+        using var watcher = new FileSystemWatcher(folder);
+        watcher.Created += (_, file) =>
+        {
+            names.Enqueue(file.Name!);
+            if (file.Name!.StartsWith("sentinel", StringComparison.Ordinal))
+            {
+                sentinels.Writer.TryWrite(file.Name);
+            }
+        };
+        watcher.EnableRaisingEvents = true;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+
+        // SQLite's setting for the whole process.
+        Run(app, $"PRAGMA temp_store_directory='{folder}'");
+        try
+        {
+            // What is seen here must be able to see a temporary file: a plain VACUUM writes one.
+            using (var other = Open(twin))
+            {
+                Run(other, "VACUUM");
+            }
+
+            await File.WriteAllTextAsync(Path.Combine(folder, "sentinel-before"), "", timeout.Token);
+            await sentinels.Reader.ReadAsync(timeout.Token);
+            names.ShouldContain(name => name.StartsWith("etilqs_", StringComparison.Ordinal));
+            names.Clear();
+
+            await CopyAsync("gone", "own");
+
+            await File.WriteAllTextAsync(Path.Combine(folder, "sentinel-after"), "", timeout.Token);
+            await sentinels.Reader.ReadAsync(timeout.Token);
+            names.ShouldBe(["sentinel-after"]);
+        }
+        finally
+        {
+            Run(app, "PRAGMA temp_store_directory=''");
+        }
+    }
+
+    [Test]
+    public void Open_WhenConnected_ShouldKeepTemporaryDataInMemory()
+    {
+        using var session = SqliteSession.Open($"Data Source={live};Pooling=False", TimeProvider.System, CancellationToken.None);
+
+        session.Text("PRAGMA temp_store").ShouldBe("2");
+    }
+
+    [Test]
+    public void Read_WhenAPlainVacuumRenumbers_ShouldGiveNumbersThatRequireRefuses()
+    {
+        using var app = Open(live);
+        Run(app, """
+            CREATE TABLE bare(t);
+            CREATE TABLE named("RowId" TEXT PRIMARY KEY);
+            CREATE TABLE "odd ""%name"(t);
+            CREATE TABLE numbered(id INTEGER PRIMARY KEY);
+            CREATE TABLE keyed(k TEXT PRIMARY KEY) WITHOUT ROWID;
+            CREATE VIRTUAL TABLE search USING fts5(t);
+            INSERT INTO bare(rowid, t) VALUES(2, 'a'), (9223372036854775807, 'b'), (9223372036854775806, 'c');
+            """);
+        using var session = SqliteSession.Open($"Data Source={live};Pooling=False", TimeProvider.System, CancellationToken.None);
+        var before = SqliteRowids.Read(session);
+
+        session.Run("VACUUM");
+        var failure = Should.Throw<DatabaseCopyException>(() => SqliteRowids.Require(before, SqliteRowids.Read(session)));
+
+        failure.Message.ShouldContain("'bare'");
+        before.Keys.Where(table => !table.StartsWith("search_", StringComparison.Ordinal)).Order(StringComparer.Ordinal)
+            .ShouldBe(["bare", "named", "odd \"%name"]);
+    }
+
+    [TestCase(3027002, "3.27.2")]
+    [TestCase(3008011, "3.8.11")]
+    public void Require_WhenSqliteIsOlderThanNeeded_ShouldNameBothVersions(int number, string version)
+    {
+        var failure = Should.Throw<DatabaseCopyException>(() => SqliteLibrary.Require(number));
+
+        failure.Message.ShouldContain("3.28.0 or later");
+        failure.Message.ShouldContain(version);
+    }
+
+    [Test]
+    public void Require_WhenSqliteIsNewEnough_ShouldAccept()
+    {
+        Should.NotThrow(() => SqliteLibrary.Require(3028000));
     }
 
     [TestCase("Data Source={0};Cache=Shared")]

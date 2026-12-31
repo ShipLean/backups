@@ -33,7 +33,12 @@ internal sealed class SqliteSession : IDisposable
         try
         {
             connection.Open();
-            return new SqliteSession(connection, clock, cancellationToken);
+            var session = new SqliteSession(connection, clock, cancellationToken);
+
+            // Sorts, statement journals and the like stay in memory: SQLite's temporary files would hold plain text
+            // outside the backup's temporary folder.
+            session.Run("PRAGMA temp_store = MEMORY");
+            return session;
         }
         catch
         {

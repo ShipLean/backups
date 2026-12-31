@@ -4,7 +4,7 @@ namespace ShipLean.Backups;
 
 // Empties tables of a copy so that nothing of their rows stays in the file: neither in the tables, nor in a full-text
 // index or in the planner's samples. The session has foreign keys off; triggers are turned off here, so nothing else
-// changes. A full-text index over a view of an emptied table is not found: the app lists that index too.
+// changes. The deleted bytes are still in the file until it is copied with VACUUM INTO. A full-text index over a view of an emptied table is not found: the app lists that index too.
 internal static partial class SqliteExcludedRows
 {
     // SQLite quotes the name (%w), as a name can't be a parameter.
@@ -48,8 +48,6 @@ internal static partial class SqliteExcludedRows
                 session.Run(DeleteSamples, table);
             }
         }
-
-        session.Run("VACUUM");
     }
 
     private static void Empty(SqliteSession session, string table)
