@@ -39,6 +39,11 @@ public sealed partial class FolderBackupDestination : IBackupDestination
     private readonly TimeProvider _timeProvider;
     private readonly ConcurrentDictionary<string, bool> _swept = new(StringComparer.Ordinal);
 
+    // The two reads of the disk whose answers a share that goes or comes back changes. They are fields so that the tests
+    // can move files at exactly those moments.
+    private readonly Func<string, FileAttributes> _attributesOf = File.GetAttributes;
+    private readonly Func<DirectoryInfo, FileSystemInfo[]> _entriesOf = folder => folder.EnumerateFileSystemInfos("*", AllEntries).ToArray();
+
     public FolderBackupDestination(FolderDestinationConfig config, BackupsOptions options, TimeProvider timeProvider)
     {
         if (!Path.IsPathFullyQualified(config.Path))
@@ -190,7 +195,7 @@ public sealed partial class FolderBackupDestination : IBackupDestination
         var folder = _root;
         foreach (var segment in segments.Take(segments.Count - 1))
         {
-            var there = Look(folder, segment, step);
+            var there = LookBelow(folder, segment, step);
             var path = Path.Join(folder, segment);
             if (there is FolderEntry.File or FolderEntry.OtherCase)
             {
@@ -199,7 +204,6 @@ public sealed partial class FolderBackupDestination : IBackupDestination
 
             if (there == FolderEntry.Missing)
             {
-                RequireRoot(step);
                 At(step, path, () => CreateFolder(path));
             }
 
@@ -217,9 +221,8 @@ public sealed partial class FolderBackupDestination : IBackupDestination
         var folder = _root;
         foreach (var segment in segments[..^1])
         {
-            if (Look(folder, segment, step) != FolderEntry.Folder)
+            if (LookBelow(folder, segment, step) != FolderEntry.Folder)
             {
-                RequireRoot(step);
                 return null;
             }
 
@@ -227,14 +230,28 @@ public sealed partial class FolderBackupDestination : IBackupDestination
         }
 
         var name = segments[^1];
-        if (!name.EndsWith(PartialSuffix, StringComparison.Ordinal) && Look(folder, name, step) == FolderEntry.File)
+        return !name.EndsWith(PartialSuffix, StringComparison.Ordinal) && LookBelow(folder, name, step) == FolderEntry.File
+            ? Path.Join(folder, name)
+            : null;
+    }
+
+    // As Look, but "not there" counts only while the folder that was looked in is still a folder: a share that went away
+    // would make everything below it look missing. It may be back by then, so the name is looked at once more.
+    private FolderEntry LookBelow(string folder, string name, string step)
+    {
+        var there = Look(folder, name, step);
+        if (there != FolderEntry.Missing)
         {
-            return Path.Join(folder, name);
+            return there;
         }
 
-        // A mount that went away in the middle would make everything look missing.
         RequireRoot(step);
-        return null;
+        if (!string.Equals(folder, _root, StringComparison.Ordinal) && AttributesOf(folder)?.HasFlag(FileAttributes.Directory) != true)
+        {
+            throw Refused(step, $"'{Relative(folder)}' went away: the folder may not be mounted");
+        }
+
+        return Look(folder, name, step);
     }
 
     private List<BackupObject> Gather(string prefix, CancellationToken cancellationToken)
@@ -253,9 +270,8 @@ public sealed partial class FolderBackupDestination : IBackupDestination
         var folder = _root;
         foreach (var part in folders)
         {
-            if (Look(folder, part, "list") != FolderEntry.Folder)
+            if (LookBelow(folder, part, "list") != FolderEntry.Folder)
             {
-                RequireRoot("list");
                 return found;
             }
 
@@ -270,7 +286,7 @@ public sealed partial class FolderBackupDestination : IBackupDestination
 
     private void Collect(DirectoryInfo folder, string path, string prefix, List<BackupObject> found, CancellationToken cancellationToken)
     {
-        var entries = At("list", folder.FullName, () => folder.EnumerateFileSystemInfos("*", AllEntries).ToArray());
+        var entries = At("list", folder.FullName, () => _entriesOf(folder));
         foreach (var entry in entries)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -282,15 +298,21 @@ public sealed partial class FolderBackupDestination : IBackupDestination
 
             // Not entry.Attributes: for an entry that is gone it has every flag set, the one for a link too.
             var attributes = At("list", entry.FullName, () => AttributesOf(entry.FullName));
+
+            // A write renames its partial file away, and leaving one out never shortens the list. For any other entry, the
+            // share may have gone and come back since, so it is looked at once more.
+            if (attributes is null && !partial)
+            {
+                RequireStillThere(folder, entry, entries);
+                attributes = At("list", entry.FullName, () => AttributesOf(entry.FullName));
+            }
+
             if (attributes is not { } flags)
             {
-                // A write renames its partial file away, and leaving one out never shortens the list.
-                if (!partial)
-                {
-                    RequireStillThere(folder, entry, entries);
-                }
+                continue;
             }
-            else if (flags.HasFlag(FileAttributes.ReparsePoint))
+
+            if (flags.HasFlag(FileAttributes.ReparsePoint))
             {
                 if (matches || mayHoldMatches)
                 {
@@ -304,19 +326,26 @@ public sealed partial class FolderBackupDestination : IBackupDestination
                     Collect(new DirectoryInfo(entry.FullName), inside, prefix, found, cancellationToken);
                 }
             }
+            else if (entry is DirectoryInfo)
+            {
+                throw Refused("list", $"'{key}' was a folder and is now a file: the folder may not be mounted");
+            }
             else if (partial)
             {
                 SweepQuietly((FileInfo)entry);
             }
             else if (matches && BackupFileKey.IsValid(key))
             {
-                if (SizeOf((FileInfo)entry) is { } size)
-                {
-                    found.Add(new BackupObject(key, size));
-                }
-                else
+                var size = SizeOf(entry.FullName);
+                if (size is null)
                 {
                     RequireStillThere(folder, entry, entries);
+                    size = SizeOf(entry.FullName);
+                }
+
+                if (size is { } bytes)
+                {
+                    found.Add(new BackupObject(key, bytes));
                 }
             }
         }
@@ -337,12 +366,13 @@ public sealed partial class FolderBackupDestination : IBackupDestination
         }
     }
 
-    // Null when the file was deleted after it was listed.
-    private static long? SizeOf(FileInfo file)
+    // Null when there is no file at the path. It asks now: what the enumeration knows of a file may be from a moment when
+    // the share was away.
+    private static long? SizeOf(string path)
     {
         try
         {
-            return file.Length;
+            return new FileInfo(path).Length;
         }
         catch (FileNotFoundException)
         {
@@ -400,11 +430,11 @@ public sealed partial class FolderBackupDestination : IBackupDestination
     }
 
     // Null only when nothing is there. File.Exists would also say so when it isn't allowed to look.
-    private static FileAttributes? AttributesOf(string path)
+    private FileAttributes? AttributesOf(string path)
     {
         try
         {
-            return File.GetAttributes(path);
+            return _attributesOf(path);
         }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
         {
