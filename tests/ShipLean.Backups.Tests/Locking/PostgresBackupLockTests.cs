@@ -75,7 +75,9 @@ public class PostgresBackupLockTests
 
         _clock.Advance(CheckInterval);
 
-        await Should.NotThrowAsync(() => lost.Task);
+        // Throws when the time is up and nothing has noticed.
+        await lost.Task;
+        lease.Lost.IsCancellationRequested.ShouldBeTrue();
     }
 
     [Test]

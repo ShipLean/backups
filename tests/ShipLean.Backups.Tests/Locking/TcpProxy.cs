@@ -8,6 +8,9 @@ namespace ShipLean.Backups.Tests.Locking;
 // Stands between a lock and the Postgres server, so that a test can do to the network what it can't ask of the server.
 internal sealed class TcpProxy : IDisposable
 {
+    // Postgres's Terminate message: "X" and its length.
+    private static ReadOnlySpan<byte> Terminate => [(byte)'X', 0, 0, 0, 4];
+
     private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
     private readonly ConcurrentBag<Socket> _sockets = [];
     private readonly CancellationTokenSource _stop = new();
@@ -40,7 +43,8 @@ internal sealed class TcpProxy : IDisposable
     // Nothing more gets through either way, and every socket stays open. New connections are accepted and never answered.
     public void GoSilent() => _silent = true;
 
-    // From now on the server is not told when a client closes its end: it still sees the session.
+    // From now on the server is told neither that a client says goodbye nor that it closes its end: it still sees the
+    // session, as it does for a moment after any close. Everything else gets through.
     public void HoldCloses() => _holdCloses = true;
 
     public void Dispose()
@@ -67,13 +71,13 @@ internal sealed class TcpProxy : IDisposable
                 var server = new Socket(SocketType.Stream, ProtocolType.Tcp);
                 _sockets.Add(server);
                 await server.ConnectAsync(_host, _port, stop);
-                _ = ForwardAsync(client, server, stop);
-                _ = ForwardAsync(server, client, stop);
+                _ = ForwardAsync(client, server, fromClient: true, stop);
+                _ = ForwardAsync(server, client, fromClient: false, stop);
             }
         }
     }
 
-    private async Task ForwardAsync(Socket from, Socket to, CancellationToken stop)
+    private async Task ForwardAsync(Socket from, Socket to, bool fromClient, CancellationToken stop)
     {
         var buffer = new byte[8192];
         int read;
@@ -84,7 +88,9 @@ internal sealed class TcpProxy : IDisposable
                 return;
             }
 
-            await to.SendAsync(buffer.AsMemory(0, read), stop);
+            // The client's goodbye is the last thing it sends.
+            var length = fromClient && _holdCloses && buffer.AsSpan(0, read).EndsWith(Terminate) ? read - Terminate.Length : read;
+            await to.SendAsync(buffer.AsMemory(0, length), stop);
         }
 
         if (!_silent && !_holdCloses)
