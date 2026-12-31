@@ -8,7 +8,7 @@ namespace ShipLean.Backups.Tests.Rules;
 [TestFixture]
 public class BackupCronTests
 {
-    // The instant the pinned backup-cron-preview.json examples are computed against.
+    // The instant the pinned preview examples are computed against.
     private static readonly DateTimeOffset PinnedNow = new(2026, 10, 24, 14, 0, 0, TimeSpan.Zero);
 
     // Midnight on the 1st of a month, for the monthly schedule below; only fake clocks read it.

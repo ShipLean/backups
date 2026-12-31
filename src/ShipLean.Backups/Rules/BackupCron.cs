@@ -5,7 +5,7 @@ namespace ShipLean.Backups.Rules;
 
 // Cronos parses (standard 5 fields, UTC) and CronExpressionDescriptor describes. The gap rule walks every occurrence in
 // the next 400 days (at most 20,000 of them), so an expression that runs too often only on some days, such as
-// "0 0,30 1 * *", is refused too.
+// "0,30 0 1 * *", is refused too.
 public sealed class BackupCron(TimeProvider time) : IBackupCron
 {
     public const string WrongFieldsError = "Enter 5 fields: minute, hour, day of month, month and day of week.";
