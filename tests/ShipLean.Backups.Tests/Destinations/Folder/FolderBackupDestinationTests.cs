@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Time.Testing;
@@ -34,10 +35,7 @@ public class FolderBackupDestinationTests
         await _destination.DisposeAsync();
         if (!OperatingSystem.IsWindows())
         {
-            foreach (var folder in Directory.EnumerateDirectories(_base, "*", SearchOption.TopDirectoryOnly))
-            {
-                File.SetUnixFileMode(folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-            }
+            MakeUsable(_base);
         }
 
         Directory.Delete(_base, recursive: true);
@@ -156,7 +154,12 @@ public class FolderBackupDestinationTests
     {
         using var content = new GatedStream();
         var write = _destination.PutAsync("a.slbk", content, CancellationToken.None);
-        await content.Paused;
+        // A write that fails never pauses: wait for either, so that it fails the test and doesn't hang it.
+        if (await Task.WhenAny(content.Paused, write) == write)
+        {
+            await write;
+        }
+
         var partial = Directory.GetFiles(_root).Single();
         File.SetLastWriteTimeUtc(partial, _clock.GetUtcNow().UtcDateTime - TimeSpan.FromDays(2));
         await using var other = new FolderBackupDestination(new FolderDestinationConfig(_root), Options, _clock);
@@ -356,6 +359,165 @@ public class FolderBackupDestinationTests
     }
 
     [Test]
+    public async Task List_WhenAFolderBelowMayNotBeRead_ShouldFailAndNameIt()
+    {
+        await PutAsync("database/a.slbk");
+        await PutAsync("database/sub/b.slbk");
+        MakeUnusable(Path.Join(_root, "database", "sub"), UnixFileMode.None);
+
+        var error = await Should.ThrowAsync<BackupDestinationException>(() => ListAsync("database/"));
+
+        error.Message.ShouldContain("no permission for 'database/sub'");
+    }
+
+    [Test]
+    public async Task Put_WhenReplacing_ShouldLeaveTheOldFilesBytesAlone()
+    {
+        Assume.That(OperatingSystem.IsWindows(), Is.False, "Needs ln.");
+        await PutAsync("a.slbk", "old");
+        var other = Path.Join(_base, "other-name");
+        using var link = Process.Start("ln", [Path.Join(_root, "a.slbk"), other]);
+        await link.WaitForExitAsync();
+
+        await PutAsync("a.slbk", "new");
+
+        (await File.ReadAllTextAsync(other)).ShouldBe("old");
+        (await File.ReadAllTextAsync(Path.Join(_root, "a.slbk"))).ShouldBe("new");
+    }
+
+    [Test]
+    public async Task List_WhileFilesAreWrittenAndDeleted_ShouldNotFail()
+    {
+        await PutAsync("database/kept.slbk");
+        using var done = new CancellationTokenSource();
+        var writers = Enumerable.Range(0, 3).Select(writer => Task.Run(async () =>
+        {
+            var i = 0;
+            while (!done.IsCancellationRequested)
+            {
+                i++;
+                await PutAsync($"database/{writer}-{i % 5}.slbk");
+                await _destination.DeleteAsync($"database/{writer}-{(i + 2) % 5}.slbk", CancellationToken.None);
+            }
+        })).ToArray();
+
+        var withoutKept = 0;
+        try
+        {
+            for (var i = 0; i < 1500; i++)
+            {
+                withoutKept += (await ListAsync("database/")).Contains("database/kept.slbk") ? 0 : 1;
+            }
+        }
+        finally
+        {
+            await done.CancelAsync();
+            await Task.WhenAll(writers);
+        }
+
+        withoutKept.ShouldBe(0);
+    }
+
+    [TestCase("database/")]
+    [TestCase("")]
+    public async Task List_WhenTheFolderGoesAwayInTheMiddle_ShouldFail(string prefix)
+    {
+        var folder = Path.Join(_root, prefix);
+        Fill(folder);
+
+        var error = await Should.ThrowAsync<BackupDestinationException>(
+            () => ListMeanwhileAsync(prefix, () => Directory.Move(folder, Path.Join(_base, "moved"))));
+
+        error.Message.ShouldContain("may not be mounted");
+    }
+
+    [TestCase("database/")]
+    [TestCase("")]
+    public async Task List_WhenTheRootIsReplacedByAnEmptyFolderInTheMiddle_ShouldFail(string prefix)
+    {
+        Fill(Path.Join(_root, prefix));
+
+        var error = await Should.ThrowAsync<BackupDestinationException>(() => ListMeanwhileAsync(prefix, () =>
+        {
+            Directory.Move(_root, Path.Join(_base, "moved"));
+            Directory.CreateDirectory(_root);
+        }));
+
+        error.Message.ShouldContain("may not be mounted");
+    }
+
+    // Nothing that was listed is found gone here: only the look at the root at the end can tell.
+    [Test]
+    public async Task List_WhenTheRootGoesAfterItsLastFileWasRead_ShouldFail()
+    {
+        Leftover(_root, $"a.slbk.{Guid.NewGuid():N}.partial", TimeSpan.Zero);
+
+        var error = await Should.ThrowAsync<BackupDestinationException>(
+            () => ListMeanwhileAsync("", () => Directory.Move(_root, Path.Join(_base, "moved"))));
+
+        error.Message.ShouldContain("may not be mounted");
+    }
+
+    [TestCase("database/")]
+    [TestCase("")]
+    public async Task List_WhenFilesAreDeletedInTheMiddle_ShouldLeaveThemOut(string prefix)
+    {
+        var files = Fill(Path.Join(_root, prefix));
+        await PutAsync(prefix + "kept.slbk");
+
+        var listed = await ListMeanwhileAsync(prefix, () =>
+        {
+            foreach (var file in files)
+            {
+                File.Delete(file);
+            }
+        });
+
+        listed.ShouldContain(prefix + "kept.slbk");
+        listed.Count.ShouldBeLessThan(files.Count + 1);
+    }
+
+    [Test]
+    public async Task Put_WhenAKeyHasHalfASurrogatePair_ShouldRefuse()
+    {
+        await Should.ThrowAsync<BackupDestinationException>(() => PutAsync("a\uD800.slbk"));
+
+        Directory.EnumerateFileSystemEntries(_root).ShouldBeEmpty();
+    }
+
+    [Test]
+    public async Task Put_WhenAKeyHasAWholeSurrogatePair_ShouldStoreIt()
+    {
+        await PutAsync("a\U0001F600.slbk");
+
+        (await ListAsync("")).ShouldBe(["a\U0001F600.slbk"]);
+    }
+
+    [Test]
+    public async Task Put_WhenASubfolderMayNotBeWritten_ShouldNameIt()
+    {
+        await PutAsync("database/a.slbk");
+        MakeUnusable(Path.Join(_root, "database"), UnixFileMode.UserRead | UnixFileMode.UserExecute);
+
+        var error = await Should.ThrowAsync<BackupDestinationException>(() => PutAsync("database/b.slbk"));
+
+        error.Message.ShouldContain("no permission for 'database/b.slbk'");
+    }
+
+    [Test]
+    public async Task Put_WhenItsFolderGoesAwayWhileWriting_ShouldSayItMayNotBeMounted()
+    {
+        await PutAsync("database/a.slbk");
+
+        var error = await Should.ThrowAsync<BackupDestinationException>(() => _destination.PutAsync(
+            "database/b.slbk",
+            new InterruptedStream(() => Directory.Move(Path.Join(_root, "database"), Path.Join(_base, "moved"))),
+            CancellationToken.None));
+
+        error.Message.ShouldContain("may not be mounted");
+    }
+
+    [Test]
     public async Task Probe_WhenFolderIsReadOnly_ShouldReportWriteStep()
     {
         MakeUnusable(_root, UnixFileMode.UserRead | UnixFileMode.UserExecute);
@@ -391,6 +553,40 @@ public class FolderBackupDestinationTests
         var config = new BackupDestinationConfig(name, null, path is null ? null : new FolderDestinationConfig(path));
 
         Should.Throw<BackupDestinationException>(() => provider.Create(config));
+    }
+
+    // Each folder before what is in it: one that can't be read can't be gone through.
+    private static void MakeUsable(string folder)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            foreach (var inner in new DirectoryInfo(folder).EnumerateDirectories().Where(d => d.LinkTarget is null))
+            {
+                File.SetUnixFileMode(inner.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                MakeUsable(inner.FullName);
+            }
+        }
+    }
+
+    // Files and partial files mixed, so that the list still has files to look at when it comes to the first partial one.
+    private static IReadOnlyList<string> Fill(string folder)
+    {
+        Directory.CreateDirectory(folder);
+        var files = Enumerable.Range(0, 40).Select(i => Path.Join(folder, $"{i}.slbk")).ToArray();
+        foreach (var file in files)
+        {
+            File.WriteAllText(file, "abc");
+            File.WriteAllText($"{file}.{Guid.NewGuid():N}.partial", "half");
+        }
+
+        return files;
+    }
+
+    private async Task<IReadOnlyList<string>> ListMeanwhileAsync(string prefix, Action meanwhile)
+    {
+        await using var destination = new FolderBackupDestination(
+            new FolderDestinationConfig(_root), Options, new HookedClock(meanwhile));
+        return await destination.ListAsync(prefix, CancellationToken.None).Select(o => o.Key).ToListAsync();
     }
 
     private static void MakeUnusable(string folder, UnixFileMode mode)

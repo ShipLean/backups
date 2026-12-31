@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -13,8 +14,10 @@ namespace ShipLean.Backups.Destinations.Folder;
 //
 // The root is never created, so a mount that is gone fails instead of filling the local disk. A share that unmounts and
 // leaves its empty mount point behind looks like an empty folder: point the destination at a folder inside the share.
-// No symbolic link below the root is followed. An object is written beside its name, flushed and renamed over it, so it
-// is whole or not there; what a crash leaves behind is removed a day later.
+// A symbolic link that is below the root when a call starts is refused. One swapped in while the call runs is followed, so
+// only the app may be able to write to the folder, on the share's side too.
+// An object is written beside its name, flushed and renamed over it, so it is whole or not there; what a crash leaves
+// behind is removed a day later.
 public sealed partial class FolderBackupDestination : IBackupDestination
 {
     private const string PartialSuffix = ".partial";
@@ -64,7 +67,11 @@ public sealed partial class FolderBackupDestination : IBackupDestination
         {
             if (Find(key, BackupProbeResult.DeleteStep) is { } path)
             {
-                File.Delete(path);
+                At(BackupProbeResult.DeleteStep, path, () =>
+                {
+                    File.Delete(path);
+                    return true;
+                });
             }
 
             return Task.FromResult(true);
@@ -153,7 +160,7 @@ public sealed partial class FolderBackupDestination : IBackupDestination
                 file.UnixCreateMode = OwnerFile;
             }
 
-            await using (var output = new FileStream(partial, file))
+            await using (var output = At(step, target, () => new FileStream(partial, file)))
             {
                 await content.CopyToAsync(output, cancellationToken);
                 await output.FlushAsync(cancellationToken);
@@ -193,7 +200,7 @@ public sealed partial class FolderBackupDestination : IBackupDestination
             if (there == FolderEntry.Missing)
             {
                 RequireRoot(step);
-                CreateFolder(path);
+                At(step, path, () => CreateFolder(path));
             }
 
             folder = path;
@@ -236,7 +243,7 @@ public sealed partial class FolderBackupDestination : IBackupDestination
         var parts = prefix.Split('/');
         var folders = parts[..^1];
         if (prefix.Contains('\\', StringComparison.Ordinal) || prefix.Contains('\0', StringComparison.Ordinal)
-            || folders.Any(part => part is "" or "." or ".."))
+            || folders.Any(part => part is "" or "." or ".." || !IsText(part)))
         {
             throw Refused("list", $"'{prefix}' is not the start of a key");
         }
@@ -255,42 +262,78 @@ public sealed partial class FolderBackupDestination : IBackupDestination
             folder = Path.Join(folder, part);
         }
 
-        Collect(new DirectoryInfo(folder), string.Concat(folders.Select(part => part + "/")), prefix, found, cancellationToken);
+        var path = string.Concat(folders.Select(part => part + "/"));
+        Collect(new DirectoryInfo(folder), path, prefix, found, cancellationToken);
         RequireRoot("list");
         return found;
     }
 
     private void Collect(DirectoryInfo folder, string path, string prefix, List<BackupObject> found, CancellationToken cancellationToken)
     {
-        foreach (var entry in folder.EnumerateFileSystemInfos("*", AllEntries))
+        var entries = At("list", folder.FullName, () => folder.EnumerateFileSystemInfos("*", AllEntries).ToArray());
+        foreach (var entry in entries)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var key = path + entry.Name;
             var inside = key + "/";
             var mayHoldMatches = inside.StartsWith(prefix, StringComparison.Ordinal) || prefix.StartsWith(inside, StringComparison.Ordinal);
             var matches = key.StartsWith(prefix, StringComparison.Ordinal);
-            if (entry.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            var partial = entry is FileInfo && entry.Name.EndsWith(PartialSuffix, StringComparison.Ordinal);
+
+            // Not entry.Attributes: for an entry that is gone it has every flag set, the one for a link too.
+            var attributes = At("list", entry.FullName, () => AttributesOf(entry.FullName));
+            if (attributes is not { } flags)
+            {
+                // A write renames its partial file away, and leaving one out never shortens the list.
+                if (!partial)
+                {
+                    RequireStillThere(folder, entry, entries);
+                }
+            }
+            else if (flags.HasFlag(FileAttributes.ReparsePoint))
             {
                 if (matches || mayHoldMatches)
                 {
                     throw Refused("list", $"'{key}' is a symbolic link");
                 }
             }
-            else if (entry is DirectoryInfo inner)
+            else if (flags.HasFlag(FileAttributes.Directory))
             {
                 if (mayHoldMatches)
                 {
-                    Collect(inner, inside, prefix, found, cancellationToken);
+                    Collect(new DirectoryInfo(entry.FullName), inside, prefix, found, cancellationToken);
                 }
             }
-            else if (entry.Name.EndsWith(PartialSuffix, StringComparison.Ordinal))
+            else if (partial)
             {
                 SweepQuietly((FileInfo)entry);
             }
-            else if (matches && BackupFileKey.IsValid(key) && SizeOf((FileInfo)entry) is { } size)
+            else if (matches && BackupFileKey.IsValid(key))
             {
-                found.Add(new BackupObject(key, size));
+                if (SizeOf((FileInfo)entry) is { } size)
+                {
+                    found.Add(new BackupObject(key, size));
+                }
+                else
+                {
+                    RequireStillThere(folder, entry, entries);
+                }
             }
+        }
+    }
+
+    // Called for an entry that went away during a list. A deleted file is left out. A folder that is gone, or a share
+    // that unmounted, fails the list: a shorter list would have the file copier delete what it no longer sees. Folders
+    // are never deleted here, so a subfolder that is still there is the same one. The root is still there after an
+    // unmount, as the mount point, so it takes something else that was listed in it to still be there.
+    private void RequireStillThere(DirectoryInfo folder, FileSystemInfo gone, IReadOnlyList<FileSystemInfo> entries)
+    {
+        var there = string.Equals(folder.FullName, _root, StringComparison.Ordinal)
+            ? entries.Any(other => AttributesOf(other.FullName) is not null)
+            : AttributesOf(folder.FullName)?.HasFlag(FileAttributes.Directory) == true;
+        if (gone is DirectoryInfo || !there)
+        {
+            throw Refused("list", $"'{Relative(gone.FullName)}' went away while it was listed: the folder may not be mounted");
         }
     }
 
@@ -307,20 +350,38 @@ public sealed partial class FolderBackupDestination : IBackupDestination
         }
     }
 
+    private string Relative(string path) => Path.GetRelativePath(_root, path);
+
+    // Says which part of the folder may not be used: the folder's own name is not enough to find it.
+    private T At<T>(string step, string path, Func<T> call)
+    {
+        try
+        {
+            return call();
+        }
+        catch (UnauthorizedAccessException)
+        {
+            throw Refused(step, $"no permission for '{Relative(path)}' ({nameof(UnauthorizedAccessException)})");
+        }
+    }
+
     // Throws for a link, and for anything that keeps the answer from being known, such as a permission or an I/O error.
     private FolderEntry Look(string folder, string name, string step)
     {
-        if (AttributesOf(Path.Join(folder, name)) is not { } attributes)
+        var path = Path.Join(folder, name);
+        if (At(step, path, () => AttributesOf(path)) is not { } attributes)
         {
             return FolderEntry.Missing;
         }
 
         if (attributes.HasFlag(FileAttributes.ReparsePoint))
         {
-            throw Refused(step, $"'{Path.GetRelativePath(_root, Path.Join(folder, name))}' is a symbolic link");
+            throw Refused(step, $"'{Relative(path)}' is a symbolic link");
         }
 
         // Only a file system that ignores case also finds the name in the other case, unless both names are really there.
+        // There, only reading the folder tells which case is stored, so an exists, a delete or a replace of a stored key
+        // costs a read of each folder on its way. Nothing is remembered between calls: others write here too.
         var otherCase = name.ToUpperInvariant();
         if (string.Equals(otherCase, name, StringComparison.Ordinal))
         {
@@ -329,7 +390,8 @@ public sealed partial class FolderBackupDestination : IBackupDestination
 
         if (!string.Equals(otherCase, name, StringComparison.Ordinal)
             && AttributesOf(Path.Join(folder, otherCase)) is not null
-            && !new DirectoryInfo(folder).EnumerateFileSystemInfos("*", AllEntries).Any(e => string.Equals(e.Name, name, StringComparison.Ordinal)))
+            && !At(step, folder, () => new DirectoryInfo(folder).EnumerateFileSystemInfos("*", AllEntries)
+                .Any(e => string.Equals(e.Name, name, StringComparison.Ordinal))))
         {
             return FolderEntry.OtherCase;
         }
@@ -366,17 +428,8 @@ public sealed partial class FolderBackupDestination : IBackupDestination
         }
     }
 
-    private static void CreateFolder(string path)
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            Directory.CreateDirectory(path);
-        }
-        else
-        {
-            Directory.CreateDirectory(path, OwnerFolder);
-        }
-    }
+    private static DirectoryInfo CreateFolder(string path)
+        => OperatingSystem.IsWindows() ? Directory.CreateDirectory(path) : Directory.CreateDirectory(path, OwnerFolder);
 
     private void SweepOnce(string folder)
     {
@@ -446,7 +499,24 @@ public sealed partial class FolderBackupDestination : IBackupDestination
     }
 
     private string[] Segments(string key, string step)
-        => BackupFileKey.IsValid(key) ? key.Split('/') : throw Refused(step, $"'{key}' is not a valid key");
+        => BackupFileKey.IsValid(key) && IsText(key) ? key.Split('/') : throw Refused(step, $"'{key}' is not a valid key");
+
+    // Half a surrogate pair is written to the disk as the replacement character, so two such keys would share a file.
+    private static bool IsText(string key)
+    {
+        var rest = key.AsSpan();
+        while (!rest.IsEmpty)
+        {
+            if (Rune.DecodeFromUtf16(rest, out _, out var used) != OperationStatus.Done)
+            {
+                return false;
+            }
+
+            rest = rest[used..];
+        }
+
+        return true;
+    }
 
     private static string InTheWay(string key, FolderEntry there) => there switch
     {
@@ -476,9 +546,12 @@ public sealed partial class FolderBackupDestination : IBackupDestination
     // call, and what its stream says is unknown. Its type and, on Unix, the system's words for its error number say enough.
     private string Describe(string step, Exception e)
     {
-        var reason = e is IOException && !OperatingSystem.IsWindows() && e.HResult > 0
-            ? $"{e.GetType().Name}: {Marshal.GetPInvokeErrorMessage(e.HResult)}"
-            : e.GetType().Name;
+        var reason = e switch
+        {
+            FileNotFoundException or DirectoryNotFoundException => $"{e.GetType().Name}: what was in use went away, so the folder may not be mounted",
+            IOException when !OperatingSystem.IsWindows() && e.HResult > 0 => $"{e.GetType().Name}: {Marshal.GetPInvokeErrorMessage(e.HResult)}",
+            _ => e.GetType().Name,
+        };
         return $"Folder {step} in '{_root}' failed ({reason}).";
     }
 
