@@ -6,20 +6,19 @@ public sealed class Rendezvous
 {
     private readonly TaskCompletionSource _both = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private int _reads;
     private int _held;
 
     public bool Armed { get; set; }
 
-    public int Reads => Volatile.Read(ref _reads);
+    // The host that is held until Release.
+    public RacingRunStore? Second { get; private set; }
 
     public int Held => Volatile.Read(ref _held);
 
     public void Release() => _released.TrySetResult();
 
-    public async Task<DateTimeOffset?> PassAsync(DateTimeOffset? read)
+    public async Task<DateTimeOffset?> PassAsync(DateTimeOffset? read, RacingRunStore host)
     {
-        Interlocked.Increment(ref _reads);
         if (!Armed)
         {
             return read;
@@ -32,6 +31,7 @@ public sealed class Rendezvous
         }
         else if (number == 2)
         {
+            Second = host;
             _both.TrySetResult();
             await _released.Task;
         }

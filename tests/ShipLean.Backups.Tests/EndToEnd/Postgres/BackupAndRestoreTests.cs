@@ -1,5 +1,6 @@
 using System.Formats.Tar;
 using System.Security.Cryptography;
+using Microsoft.Extensions.Time.Testing;
 
 namespace ShipLean.Backups.Tests.EndToEnd.Postgres;
 
@@ -7,6 +8,7 @@ namespace ShipLean.Backups.Tests.EndToEnd.Postgres;
 [TestFixture]
 public class BackupAndRestoreTests
 {
+    // backup_run is left out: the dump is taken during its own run, so it holds that run as Running and the source no longer does.
     private static readonly string[] Kept = ["project", "work_item", "attachment", "backup_settings", "project_items"];
 
     private ConsumerDatabase _app = null!;
@@ -29,6 +31,13 @@ public class BackupAndRestoreTests
     private string Downloaded => Path.Combine(_restore.FullName, "downloaded");
 
     private string Restored => Path.Combine(_restore.FullName, "restored");
+
+    // Retention goes by StartedAt, and a system clock can step back between two runs.
+    private static Task<BackupRun> LaterBackupAsync(ConsumerApp app, FakeTimeProvider clock)
+    {
+        clock.Advance(TimeSpan.FromMinutes(1));
+        return app.BackUpAsync();
+    }
 
     [Test]
     public async Task Backup_WhenRestoredIntoANewServer_ShouldHoldTheSameRowsAndFiles()
@@ -115,11 +124,12 @@ public class BackupAndRestoreTests
         await _app.AddFileAsync("attachments/kept", "text/plain", "kept"u8.ToArray());
         await _app.AddFileAsync("attachments/dropped", "text/plain", "dropped"u8.ToArray());
         await _app.SaveSettingsAsync(keep: 3);
-        await using var app = await ConsumerApp.StartAsync(_app);
+        var clock = new FakeTimeProvider(TimeProvider.System.GetUtcNow());
+        await using var app = await ConsumerApp.StartAsync(_app, clock: clock);
         var runs = new List<BackupRun>();
         for (var i = 0; i < 5; i++)
         {
-            runs.Add(await app.BackUpAsync());
+            runs.Add(await LaterBackupAsync(app, clock));
             if (i == 1)
             {
                 (await Restore.KeysAsync(_app.Bucket)).ShouldContain("backups/e2e/attachments/g1/attachments/dropped.slbk");
@@ -142,14 +152,15 @@ public class BackupAndRestoreTests
     {
         var file = await _app.AddFileAsync("attachments/first", "image/png", RandomNumberGenerator.GetBytes(1000));
         await _app.SaveSettingsAsync(keep: 1);
-        await using var app = await ConsumerApp.StartAsync(_app);
+        var clock = new FakeTimeProvider(TimeProvider.System.GetUtcNow());
+        await using var app = await ConsumerApp.StartAsync(_app, clock: clock);
         var complete = await app.BackUpAsync();
         var before = await Restore.ContentAsync(_app.ConnectionString, "project", "work_item");
 
         // A row whose file is gone: the source can't open it, so every copy from now on fails.
         await _app.ExecuteAsync("INSERT INTO attachment (key, content_type) VALUES ('attachments/lost', 'text/plain')");
-        var second = await app.BackUpAsync();
-        var third = await app.BackUpAsync();
+        var second = await LaterBackupAsync(app, clock);
+        var third = await LaterBackupAsync(app, clock);
 
         complete.State.ShouldBe(BackupRunState.Succeeded, app.Log.Text);
         (second.State, third.State).ShouldBe((BackupRunState.Failed, BackupRunState.Failed), app.Log.Text);

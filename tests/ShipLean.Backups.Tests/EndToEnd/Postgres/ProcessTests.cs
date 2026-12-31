@@ -47,6 +47,27 @@ public class ProcessTests
     }
 
     [Test]
+    public async Task Lock_WhenHeldByAnotherHost_ShouldRefuseItsBackUpNow()
+    {
+        await using var one = await ConsumerApp.StartAsync(_app);
+        await using var two = await ConsumerApp.StartAsync(_app);
+        one.Gate.Closed = true;
+        var going = await one.BackUpNowAsync();
+        await one.Gate.Reached;
+
+        var asked = await two.Trigger.RequestAsync(BackupTriggerKind.Manual, "bob", null, CancellationToken.None);
+        var during = await two.RowAsync(going.Id);
+        one.Gate.Release();
+        var finished = await one.Runs.NextAsync();
+
+        asked.Refusal.ShouldBe(BackupRefusal.Busy, two.Log.Text);
+        during.State.ShouldBe(BackupRunState.Running);
+        finished.Succeeded.ShouldBeTrue(one.Log.Text);
+        var row = (await two.Store.RecentAsync(100, CancellationToken.None)).ShouldHaveSingleItem();
+        (row.Id, row.State).ShouldBe((going.Id, BackupRunState.Succeeded));
+    }
+
+    [Test]
     public async Task Lock_WhenLostInTheMiddle_ShouldStopTheRunAndLeaveTheNewOneAlone()
     {
         await using var one = await ConsumerApp.StartAsync(_app);
@@ -117,15 +138,18 @@ public class ProcessTests
         await _app.SaveSettingsAsync(enabled: true, savedAt: start);
         await using var one = await ScheduledAsync(clock, rendezvous);
         await using var two = await ScheduledAsync(clock, rendezvous);
-        await Worlds.WaitUntilAsync(() => Task.FromResult(rendezvous.Reads >= 2));
+        await Worlds.WaitUntilAsync(() => Task.FromResult(((RacingRunStore)one.Store).Reads > 0 && ((RacingRunStore)two.Store).Reads > 0));
         rendezvous.Armed = true;
 
         await Worlds.AdvanceUntilAsync(clock, TimeSpan.FromSeconds(10), () => Task.FromResult(rendezvous.Held >= 2));
         await Worlds.WaitUntilAsync(async () => (await one.Store.LastSuccessAsync(CancellationToken.None)) is not null);
         await Worlds.WaitUntilAsync(async () => await Worlds.LockHoldersAsync(_app) == 0);
         // The second host now asks for the occurrence it saw as due, after the first has run it.
+        var second = rendezvous.Second.ShouldNotBeNull();
+        var seen = second.Reads;
         rendezvous.Release();
-        await Worlds.AdvanceUntilAsync(clock, TimeSpan.FromSeconds(10), () => Task.FromResult(rendezvous.Held >= 4));
+        // Only that host's own next read shows that it has had its answer.
+        await Worlds.AdvanceUntilAsync(clock, TimeSpan.FromSeconds(10), () => Task.FromResult(second.Reads > seen));
 
         var rows = await one.Store.RecentAsync(100, CancellationToken.None);
         var row = rows.ShouldHaveSingleItem(one.Log.Text + two.Log.Text);
