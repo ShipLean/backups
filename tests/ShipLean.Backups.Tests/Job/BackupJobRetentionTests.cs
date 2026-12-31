@@ -202,6 +202,43 @@ public class BackupJobRetentionTests
         job.Destination.Deletes.ShouldBeEmpty();
     }
 
+    // The list is read before the claim and again before old generations go.
+    [TestCase(1)]
+    [TestCase(2)]
+    public async Task Run_WhenTheLockIsGoneButNotYetNoticed_ShouldNotDeleteWhatNeedsIt(int atList)
+    {
+        using var job = new JobHarness { Files = await FilesAsync(Removing, "a") };
+        var first = await job.RunAsync(JobHarness.Config(keep: 1, files: true));
+        SilentlyLostLease? held = null;
+        job.Leasing = lease => held = new SilentlyLostLease(lease);
+        var lists = 0;
+        job.Destination.Listing = prefix =>
+        {
+            if (prefix == "p/database/" && ++lists == atList)
+            {
+                held!.Gone = true;
+            }
+        };
+
+        var second = await job.RunAsync(JobHarness.Config(keep: 1, files: true, generation: 2));
+
+        second.State.ShouldBe(BackupRunState.Succeeded);
+        (job.Row(first.Id).PrunedAt is null).ShouldBe(atList == 1);
+        (await job.KeysAsync("p/attachments/g1/")).Count.ShouldBe(1);
+    }
+
+    [Test]
+    public async Task Run_WhenTheLockIsGoneBeforeTheUpload_ShouldUploadNothing()
+    {
+        using var job = new JobHarness();
+        job.Leasing = lease => new SilentlyLostLease(lease) { Gone = true };
+
+        var run = await job.RunAsync(JobHarness.Config());
+
+        run.Error.ShouldBe("Stopped: the backup lease was lost, so another instance may be running a backup.");
+        job.Destination.Puts.ShouldBeEmpty();
+    }
+
     [Test]
     public async Task Run_WhenOtherDestinationHasRuns_ShouldNotTouchThem()
     {

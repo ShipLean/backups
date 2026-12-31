@@ -53,6 +53,8 @@ internal sealed class JobHarness : IDisposable
 
     public DirectoryInfo Temp { get; } = Directory.CreateTempSubdirectory("backups-job-tests-");
 
+    public Func<IBackupLease, IBackupLease> Leasing { get; set; } = lease => lease;
+
     public ServiceProvider Services => _services ??= Build();
 
     public IBackupCipher Cipher => Services.GetRequiredService<IBackupCipher>();
@@ -78,7 +80,7 @@ internal sealed class JobHarness : IDisposable
         await using (var lease = (await Lock.TryTakeAsync(CancellationToken.None)).ShouldNotBeNull())
         {
             (await Store.TryAddRunningAsync(row, CancellationToken.None)).ShouldBeNull();
-            await job.RunAsync(row, lease, config, cancellationToken);
+            await job.RunAsync(row, Leasing(lease), config, cancellationToken);
         }
 
         Clock.Advance(TimeSpan.FromMinutes(1));
