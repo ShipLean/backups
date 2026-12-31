@@ -7,7 +7,7 @@ namespace ShipLean.Backups;
 // The tar archive (PAX) of one run: database.<extension>, then folders/<name>/<relative path>, then files/<key> with the
 // content type in a PAX attribute. Output needn't seek, but every content stream must: a tar header holds the size. That
 // size is taken when an entry starts: what a file gains while it is copied is left out, and one that ends early throws
-// IOException, after which the archive is unusable. What the reader would refuse or couldn't read back is refused here,
+// IOException. After any failure while copying the archive is unusable, and every later Add throws. What the reader would refuse or couldn't read back is refused here,
 // with ArgumentException. Disposing writes the end and leaves output open.
 public sealed class BackupArchiveWriter(Stream output) : IAsyncDisposable
 {
@@ -22,6 +22,7 @@ public sealed class BackupArchiveWriter(Stream output) : IAsyncDisposable
     private readonly TarWriter _tar = new(output, TarEntryFormat.Pax, leaveOpen: true);
     private readonly HashSet<string> _names = new(StringComparer.Ordinal);
     private bool _hasDatabase;
+    private bool _broken;
 
     public Task AddDatabaseAsync(string extension, Stream content, CancellationToken cancellationToken = default)
     {
@@ -84,6 +85,11 @@ public sealed class BackupArchiveWriter(Stream output) : IAsyncDisposable
 
     private Task AddAsync(string name, Stream content, string? contentType, CancellationToken cancellationToken)
     {
+        if (_broken)
+        {
+            throw new InvalidOperationException("An earlier file failed while it was copied, so nothing more can be added to this archive.");
+        }
+
         if (!content.CanSeek)
         {
             throw new ArgumentException("The content must be seekable, since a tar header holds its size.", nameof(content));
@@ -124,6 +130,14 @@ public sealed class BackupArchiveWriter(Stream output) : IAsyncDisposable
             // What someone unpacks by hand holds a plain database and keys.
             Mode = UnixFileMode.UserRead | UnixFileMode.UserWrite,
         };
-        return _tar.WriteEntryAsync(entry, cancellationToken);
+        return WriteAsync(entry, cancellationToken);
+    }
+
+    // Half an entry is in the output once a copy fails, and what came after it couldn't be read back.
+    private async Task WriteAsync(PaxTarEntry entry, CancellationToken cancellationToken)
+    {
+        _broken = true;
+        await _tar.WriteEntryAsync(entry, cancellationToken);
+        _broken = false;
     }
 }

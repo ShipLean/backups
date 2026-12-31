@@ -139,6 +139,15 @@ public class BackupArchiveTests
         error.Message.ShouldNotContain("secret");
     }
 
+    [Test]
+    public async Task Writer_WhenAFileFailedBefore_ShouldRefuseTheNext()
+    {
+        await using var writer = new BackupArchiveWriter(new MemoryStream());
+        await Should.ThrowAsync<IOException>(() => writer.AddFileAsync("shrinks", "t", new ChangingStream([1, 2, 3], 3000)));
+
+        await Should.ThrowAsync<InvalidOperationException>(() => writer.AddFileAsync("later", "t", Content("lost otherwise")));
+    }
+
     [TestCase("a\nb")]
     [TestCase("ab\n")]
     public async Task Writer_WhenANameHoldsALineFeed_ShouldThrow(string name)
