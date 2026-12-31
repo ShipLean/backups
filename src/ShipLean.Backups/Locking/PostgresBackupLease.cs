@@ -3,14 +3,13 @@ using Npgsql;
 
 namespace ShipLean.Backups.Locking;
 
-// Every 15 seconds the lease checks on its own connection that it still holds the lock; when the check fails, Lost is
+// Every check interval the lease checks on its own connection that it still holds the lock; when the check fails, Lost is
 // cancelled and stays cancelled. Disposing it unlocks and closes the connection.
 internal sealed class PostgresBackupLease : IBackupLease
 {
-    public static readonly TimeSpan CheckInterval = TimeSpan.FromSeconds(15);
-
     private readonly NpgsqlConnection _connection;
     private readonly TimeProvider _clock;
+    private readonly TimeSpan _checkInterval;
     // One command at a time: the loss check and EnsureHeldAsync share the connection. Never disposed, so that a call
     // that comes as the lease is released gets its turn and is told so.
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -20,10 +19,11 @@ internal sealed class PostgresBackupLease : IBackupLease
     private int _released;
     private bool _closed;
 
-    public PostgresBackupLease(NpgsqlConnection connection, TimeProvider clock)
+    public PostgresBackupLease(NpgsqlConnection connection, TimeProvider clock, TimeSpan checkInterval)
     {
         _connection = connection;
         _clock = clock;
+        _checkInterval = checkInterval;
         Lost = _lost.Token;
         _checks = CheckEveryIntervalAsync();
     }
@@ -127,7 +127,7 @@ internal sealed class PostgresBackupLease : IBackupLease
         {
             while (true)
             {
-                await Task.Delay(CheckInterval, _clock, _stop.Token);
+                await Task.Delay(_checkInterval, _clock, _stop.Token);
                 await EnsureHeldAsync(_stop.Token);
             }
         }

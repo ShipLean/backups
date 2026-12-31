@@ -12,7 +12,7 @@ public class PostgresBackupLockTests
     private const int ShipLeanNamespace = 0x42_4B_55_50;
     private const int ShipLeanKey = 1;
 
-    private static readonly TimeSpan CheckInterval = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan CheckInterval = BackupLeaseTimes.Default.CheckInterval;
 
     private readonly FakeTimeProvider _clock = new(new DateTimeOffset(2026, 3, 1, 12, 0, 0, TimeSpan.Zero));
     private LockDatabase _database = null!;
@@ -60,6 +60,22 @@ public class PostgresBackupLockTests
         // Only the clock moves: nothing but the lease's own check may notice.
         await AdvanceUntilLostAsync(lease);
         lease.Lost.IsCancellationRequested.ShouldBeTrue();
+    }
+
+    // One interval and no more: a lease that waits longer than the server's idle limit is ended before its first check.
+    [Test]
+    public async Task Lease_WhenOneIntervalHasPassed_ShouldHaveChecked()
+    {
+        await using var lease = (await Lock().TryTakeAsync(default)).ShouldNotBeNull();
+        await _database.TerminateHolderAsync();
+        var lost = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var registration = lease.Lost.Register(() => lost.TrySetResult());
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await using var onLimit = limit.Token.Register(() => lost.TrySetCanceled());
+
+        _clock.Advance(CheckInterval);
+
+        await Should.NotThrowAsync(() => lost.Task);
     }
 
     [Test]
