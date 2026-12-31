@@ -154,6 +154,19 @@ public class BackupHealthRuleTests
         health.ShouldBe(BackupHealth.Overdue);
     }
 
+    // No backup will ever start by itself, however well the last one went.
+    [TestCase("not a cron", true, BackupHealth.Overdue)]
+    [TestCase("0 0 31 2 *", true, BackupHealth.Overdue)]
+    [TestCase("0 0 31 2 *", false, BackupHealth.Ok)]
+    public void Health_WhenTheScheduleNeverComes_ShouldBeOverdue(string cron, bool enabled, BackupHealth expected)
+    {
+        var success = Run(BackupRunState.Succeeded, Now.AddMinutes(-10));
+
+        var health = Health(Daily with { Cron = cron, Enabled = enabled }, [success], lastSuccess: success);
+
+        health.ShouldBe(expected);
+    }
+
     [Test]
     public void Health_WhenSucceededOnTime_ShouldBeOk()
     {

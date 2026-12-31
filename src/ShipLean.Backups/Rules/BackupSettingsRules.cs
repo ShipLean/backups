@@ -4,9 +4,11 @@ using Amazon;
 namespace ShipLean.Backups.Rules;
 
 // What a save or a connection test may send, checked before anything is read or written. The first error is the one an
-// app shows, and no message repeats the value (an endpoint URL may hold a password). What is missing altogether (the
-// destination, its settings block, a passphrase) and what "keep the saved secret" means are the app's to check, since
-// only it knows the saved settings.
+// app shows, and no message repeats the value (an endpoint URL may hold a password). Only the app knows the saved
+// settings, so it decides first what a value that was left out means:
+// - Destination throws ArgumentNullException when the destination, or the block its provider names, is null.
+// - Passphrase refuses null. Call it only for a new passphrase, not when the saved one is kept.
+// - A null SecretKey is accepted, for the app to fill from its saved settings.
 public sealed partial class BackupSettingsRules(IBackupCron schedule)
 {
     public const string ProviderField = "provider";
@@ -61,7 +63,7 @@ public sealed partial class BackupSettingsRules(IBackupCron schedule)
         ? Refuse<int>($"Keep between {MinKeepCount} and {MaxKeepCount} backups.", KeepCountField)
         : Accept(keepCount);
 
-    // A new passphrase as typed (never trimmed: spaces count). An app that keeps the saved one doesn't ask.
+    // A new passphrase as typed (never trimmed: spaces count). Null is refused, so don't call it to keep the saved one.
     public static BackupRuleResult<string> Passphrase(string? passphrase)
     {
         if (passphrase is null)

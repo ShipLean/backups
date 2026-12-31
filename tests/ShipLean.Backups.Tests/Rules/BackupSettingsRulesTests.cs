@@ -36,6 +36,8 @@ public class BackupSettingsRulesTests
         yield return Case("BucketTooShort", bucket, Valid with { Bucket = "ab" });
         yield return Case("BucketTooLong", bucket, Valid with { Bucket = new string('a', 64) });
         yield return Case("BucketEndsWithDot", bucket, Valid with { Bucket = "backups." });
+        yield return Case("BucketStartsWithDot", bucket, Valid with { Bucket = ".backups" });
+        yield return Case("BucketStartsWithHyphen", bucket, Valid with { Bucket = "-backups" });
         yield return Case("BucketHasTwoDots", bucket, Valid with { Bucket = "team..backups" });
         yield return Case("BucketIsAnIpAddress", bucket, Valid with { Bucket = "192.168.1.10" });
         foreach (var name in new[] { "xn--backups", "sthree-backups", "amzn-s3-demo-backups", "backups-s3alias", "backups--ol-s3", "backups.mrap", "backups--x-s3", "backups--table-s3" })
@@ -56,6 +58,8 @@ public class BackupSettingsRulesTests
         yield return Case("RegionIsNotAnAwsOne", region, Valid with { Region = "us-east-1x" });
         yield return Case("EndpointRegionBlank", region, Valid with { EndpointUrl = Endpoint, Region = "" });
         yield return Case("EndpointRegionHasASpace", region, Valid with { EndpointUrl = Endpoint, Region = "us east 1" });
+
+        yield return Case("EndpointRegionTooLong", region, Valid with { EndpointUrl = Endpoint, Region = new string('r', 65) });
 
         const string prefix = BackupSettingsRules.PrefixField;
         yield return Case("PrefixStartsWithSlash", prefix, Valid with { Prefix = "/prod" });
@@ -107,6 +111,15 @@ public class BackupSettingsRulesTests
         result.Value.ShouldBe(new BackupDestinationConfig(
             BackupDestinationConfig.S3Provider,
             new S3DestinationConfig("us-east-1", Endpoint, "team-backups", "prod/", true, "AKIAEXAMPLE", "secret")));
+    }
+
+    [Test]
+    public void Destination_WhenEveryFieldIsAsLongAsAllowed_ShouldAccept()
+    {
+        var result = S3(new S3DestinationConfig(
+            new string('r', 62) + "_1", Endpoint, new string('b', 63), new string('p', 255) + "/", false, new string('A', 256), new string('s', 256)));
+
+        result.Error.ShouldBeNull();
     }
 
     // A blank endpoint or access key ID is none, and the secret stays as sent: the app may still fill in a saved one.
@@ -231,6 +244,14 @@ public class BackupSettingsRulesTests
         };
 
         errors.ShouldAllBe(error => error != null && !error.Message.Contains("zq9"));
+    }
+
+    [Test]
+    public void Result_WhenPrinted_ShouldNotShowTheValue()
+    {
+        BackupSettingsRules.Passphrase("zq9 a passphrase").ToString().ShouldBe("Accepted");
+        S3(Valid with { SecretKey = "zq9secret" }).ToString().ShouldBe("Accepted");
+        BackupSettingsRules.KeepCount(0).ToString().ShouldContain("keepCount");
     }
 
     [Test]
