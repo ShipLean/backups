@@ -6,6 +6,13 @@ internal sealed record CliOptions(string In, string? Out, bool Overwrite)
     // Error is the usage message when the arguments are wrong; Options is null then.
     public static (CliOptions? Options, string? Error) Parse(IReadOnlyList<string> args, bool takesOut, bool takesOverwrite)
     {
+        const string passphraseOption = "--passphrase=";
+        if (args.Any(arg => arg.StartsWith(passphraseOption, StringComparison.OrdinalIgnoreCase)))
+        {
+            // Not an option, and its value must not reach the screen or a log.
+            return (null, $"Unexpected or incomplete argument '{passphraseOption}...'.");
+        }
+
         string? input = null;
         string? output = null;
         var overwrite = false;

@@ -3,6 +3,7 @@ using System.Formats.Tar;
 using System.Text;
 using Microsoft.Extensions.Configuration;
 using ShipLean.Backups.Cli;
+using ShipLean.Backups.Crypto;
 using ShipLean.Backups.Testing.Copying;
 
 namespace ShipLean.Backups.Tests.Cli;
@@ -205,7 +206,7 @@ public class BackupCliTests
         (await _store.ExistsAsync("attachments/good", CancellationToken.None)).ShouldBeTrue();
         (await _store.ExistsAsync("attachments/bad", CancellationToken.None)).ShouldBeFalse();
         run.Error.ShouldContain("bad.slbk");
-        run.Error.ShouldContain("--overwrite after the first");
+        run.Error.ShouldContain("newest first, without --overwrite");
         (run.Output + run.Error).ShouldNotContain(Passphrase);
     }
 
@@ -269,7 +270,7 @@ public class BackupCliTests
         var overwritten = await RunAsync(["restore-blobs", "--in", Path.Combine(_dir, "in"), "--overwrite"]);
 
         skipped.Exit.ShouldBe(0);
-        skipped.Output.ShouldContain("Restored 0, skipped 1 (already in the store), failed 0.");
+        skipped.Output.ShouldContain("Restored 0, skipped 1 (already in the store, not compared), failed 0.");
         overwritten.Exit.ShouldBe(0);
         await AssertBlobAsync("attachments/one", "text/html", "new");
     }
@@ -288,7 +289,7 @@ public class BackupCliTests
 
         run.Exit.ShouldBe(0, run.Error);
         await AssertBlobAsync("attachments/one", "text/html", "new");
-        run.Output.ShouldContain("Restored 1, skipped 1 (already in the store), failed 0.");
+        run.Output.ShouldContain("Restored 1, skipped 1 (already in the store, not compared), failed 0.");
     }
 
     [Test]
@@ -336,8 +337,8 @@ public class BackupCliTests
 
         run.Exit.ShouldBe(1);
         run.Error.ShouldContain("the blob store refused 'attachments/one'");
-        run.Error.ShouldContain("run again with --overwrite");
-        run.Output.ShouldContain("Restored 1, skipped 0 (already in the store), failed 1.");
+        run.Error.ShouldContain("run the command again without --overwrite");
+        run.Output.ShouldContain("Restored 1, skipped 0 (already in the store, not compared), failed 1.");
     }
 
     [Test]
@@ -357,7 +358,7 @@ public class BackupCliTests
         run.Exit.ShouldBe(1);
         run.Error.ShouldContain("the blob store refused 'attachments/one'");
         await AssertBlobAsync("attachments/two", "text/plain", "second");
-        run.Output.ShouldContain("Restored 1, skipped 0 (already in the store), failed 1.");
+        run.Output.ShouldContain("Restored 1, skipped 0 (already in the store, not compared), failed 1.");
     }
 
     [TestCase(false)]
@@ -395,7 +396,7 @@ public class BackupCliTests
         run.Exit.ShouldBe(0, run.Error);
         await AssertBlobAsync("attachments/one", "image/png", "first");
         await AssertBlobAsync("attachments/two", "text/plain", "kept");
-        run.Output.ShouldContain("Restored 1, skipped 1 (already in the store), failed 0.");
+        run.Output.ShouldContain("Restored 1, skipped 1 (already in the store, not compared), failed 0.");
         run.Output.ShouldContain("decrypt-backup");
         (await _store.ListAsync(CancellationToken.None).CountAsync()).ShouldBe(2);
         Directory.GetFiles(_temp).ShouldBeEmpty();
@@ -464,8 +465,291 @@ public class BackupCliTests
         exit.ShouldBe(2);
         error.ToString().ShouldContain("ACME_BK_PASSPHRASE");
         error.ToString().ShouldContain("ACME_STORE_*");
+        error.ToString().ShouldContain("--overwrite replaces files that are in the store already, newer ones included.");
         error.ToString().ShouldContain("folder of recordings .slbk objects");
         error.ToString().ShouldNotContain("SHIPLEAN", Case.Insensitive);
+    }
+
+    [TestCase("versioned/g1/v1", "versioned/g1/v2")]
+    [TestCase("attachments/g1", "versioned/g1/v2")]
+    [TestCase("attachments/g1", "attachments/g2")]
+    public async Task RestoreBlobs_WhenTheNewestCopyIsCut_ShouldEndWithItOnceItIsDownloadedAgain(string older, string newer)
+    {
+        await CopyAsync(older, "attachments/one", "old", Passphrase);
+        var newest = await CopyAsync(newer, "attachments/one", "new", Passphrase);
+        await File.WriteAllBytesAsync(newest, (await File.ReadAllBytesAsync(newest))[..5]);
+        string[] args = ["restore-blobs", "--in", Path.Combine(_dir, "in")];
+
+        var first = await RunAsync(args);
+        var afterFirst = await _store.ExistsAsync("attachments/one", CancellationToken.None);
+        await CopyAsync(newer, "attachments/one", "new", Passphrase);
+        var second = await RunAsync(args);
+
+        first.Exit.ShouldBe(1);
+        first.Error.ShouldContain("it is an older copy of 'attachments/one'");
+        first.Error.ShouldContain("Download a damaged file again and run the command again");
+        first.Error.ShouldNotContain("with --overwrite");
+        first.Output.ShouldContain("Restored 0, skipped 0 (already in the store, not compared), failed 1.");
+        afterFirst.ShouldBeFalse();
+        second.Exit.ShouldBe(0, second.Error);
+        await AssertBlobAsync("attachments/one", "text/plain", "new");
+    }
+
+    [Test]
+    public async Task RestoreBlobs_WhenTheDamagedNewestCopyIsTakenOut_ShouldRestoreTheOlderOne()
+    {
+        await CopyAsync("versioned/g1/v1", "attachments/one", "old", Passphrase);
+        var newest = await CopyAsync("versioned/g1/v2", "attachments/one", "new", OtherPassphrase);
+        string[] args = ["restore-blobs", "--in", Path.Combine(_dir, "in")];
+
+        var first = await RunAsync(args);
+        File.Delete(newest);
+        var second = await RunAsync(args);
+
+        first.Error.ShouldContain("take it out of the folder to restore this older copy");
+        second.Exit.ShouldBe(0, second.Error);
+        await AssertBlobAsync("attachments/one", "text/plain", "old");
+    }
+
+    [TestCase(false, "(already in the store, not compared), failed 1.")]
+    [TestCase(true, "Restored 0, skipped 0")]
+    public async Task RestoreBlobs_WhenTheStoreHasTheKeyAndTheNewestCopyIsCut_ShouldKeepTheStoresFile(bool overwrite, string summary)
+    {
+        await PutAsync("attachments/one", "text/plain", "live");
+        await CopyAsync("versioned/g1/v1", "attachments/one", "old", Passphrase);
+        await CopyAsync("versioned/g1/v2", "attachments/one", "new", OtherPassphrase);
+        string[] args = ["restore-blobs", "--in", Path.Combine(_dir, "in")];
+
+        var run = await RunAsync(overwrite ? [.. args, "--overwrite"] : args);
+
+        run.Exit.ShouldBe(1);
+        run.Output.ShouldContain(summary);
+        await AssertBlobAsync("attachments/one", "text/plain", "live");
+    }
+
+    [Test]
+    public async Task RestoreBlobs_WhenTheStoreHoldsANewerFileAndRefusesAnother_ShouldKeepItWhenRunAgain()
+    {
+        await PutAsync("attachments/one", "text/plain", "live");
+        await CopyAsync("attachments/g1", "attachments/one", "old", Passphrase);
+        await CopyAsync("attachments/g1", "attachments/two", "second", Passphrase);
+        var refusing = new ProbeTarget(_store, _ => throw new IOException("disk full"));
+        string[] args = ["restore-blobs", "--in", Path.Combine(_dir, "in")];
+
+        var first = await RunAsync(args, open: _ => refusing);
+        var second = await RunAsync(args);
+
+        first.Exit.ShouldBe(1);
+        first.Error.ShouldContain("run the command again without --overwrite");
+        first.Error.ShouldContain("set SHIPLEAN_BACKUP_TEMP");
+        first.Error.ShouldNotContain("with --overwrite");
+        first.Error.ShouldNotContain("passphrase");
+        second.Exit.ShouldBe(0, second.Error);
+        await AssertBlobAsync("attachments/one", "text/plain", "live");
+        await AssertBlobAsync("attachments/two", "text/plain", "second");
+    }
+
+    [Test]
+    public async Task RestoreBlobs_WhenTheStoreRefusesTheNewestCopyOnce_ShouldEndWithItWhenRunAgain()
+    {
+        await CopyAsync("versioned/g1/v1", "attachments/one", "old", Passphrase);
+        await CopyAsync("versioned/g1/v2", "attachments/one", "new", Passphrase);
+        var puts = 0;
+        var refusingOnce = new ProbeTarget(_store, _ =>
+        {
+            if (++puts == 1)
+            {
+                throw new IOException("busy");
+            }
+        });
+        string[] args = ["restore-blobs", "--in", Path.Combine(_dir, "in")];
+
+        var first = await RunAsync(args, open: _ => refusingOnce);
+        var second = await RunAsync(args);
+
+        first.Exit.ShouldBe(1);
+        puts.ShouldBe(1);
+        second.Exit.ShouldBe(0, second.Error);
+        await AssertBlobAsync("attachments/one", "text/plain", "new");
+    }
+
+    [Test]
+    public async Task RestoreBlobs_WhenStoppedAndRunAgain_ShouldEndWithTheNewestCopies()
+    {
+        foreach (var key in new[] { "attachments/one", "attachments/two" })
+        {
+            await CopyAsync("versioned/g1/v1", key, "old", Passphrase);
+            await CopyAsync("versioned/g1/v2", key, "new", Passphrase);
+        }
+
+        using var stop = new CancellationTokenSource();
+        var puts = 0;
+        var stopping = new ProbeTarget(_store, _ =>
+        {
+            if (++puts == 2)
+            {
+                stop.Cancel();
+            }
+        });
+        string[] args = ["restore-blobs", "--in", Path.Combine(_dir, "in")];
+
+        var first = await RunAsync(args, open: _ => stopping, cancellationToken: stop.Token);
+        var second = await RunAsync(args);
+
+        first.Exit.ShouldBe(1);
+        first.Error.ShouldContain("Run the command again without --overwrite");
+        second.Exit.ShouldBe(0, second.Error);
+        await AssertBlobAsync("attachments/one", "text/plain", "new");
+        await AssertBlobAsync("attachments/two", "text/plain", "new");
+    }
+
+    [TestCase(Passphrase, OtherPassphrase)]
+    [TestCase(OtherPassphrase, Passphrase)]
+    public async Task RestoreBlobs_WhenOneFolderHoldsTwoGenerations_ShouldEndWithTheNewestInEitherOrder(string first, string second)
+    {
+        // OtherPassphrase is generation 1's, Passphrase generation 2's.
+        await CopyAsync("attachments/g1", "attachments/one", "old", OtherPassphrase);
+        await CopyAsync("attachments/g1", "attachments/gone", "only in one", OtherPassphrase);
+        await CopyAsync("attachments/g2", "attachments/one", "new", Passphrase);
+        string[] args = ["restore-blobs", "--in", Path.Combine(_dir, "in")];
+
+        var one = await RunAsync(args, first);
+        var two = await RunAsync(args, second);
+
+        one.Error.ShouldContain("run once for each, newest first, without --overwrite");
+        two.Output.ShouldContain("not compared");
+        await AssertBlobAsync("attachments/one", "text/plain", "new");
+        await AssertBlobAsync("attachments/gone", "text/plain", "only in one");
+    }
+
+    [Test]
+    public async Task RestoreBlobs_WhenEachGenerationHasItsFolder_ShouldEndWithTheNewestRunNewestFirst()
+    {
+        await CopyAsync("attachments/g1", "attachments/one", "old", OtherPassphrase);
+        await CopyAsync("attachments/g1", "attachments/gone", "only in one", OtherPassphrase);
+        await CopyAsync("attachments/g2", "attachments/one", "new", Passphrase);
+        var folders = Path.Combine(_dir, "in", "attachments");
+
+        var newer = await RunAsync(["restore-blobs", "--in", Path.Combine(folders, "g2")]);
+        var older = await RunAsync(["restore-blobs", "--in", Path.Combine(folders, "g1")], OtherPassphrase);
+
+        newer.Exit.ShouldBe(0, newer.Error);
+        older.Exit.ShouldBe(0, older.Error);
+        older.Output.ShouldContain("Restored 1, skipped 1 (already in the store, not compared), failed 0.");
+        await AssertBlobAsync("attachments/one", "text/plain", "new");
+        await AssertBlobAsync("attachments/gone", "text/plain", "only in one");
+    }
+
+    // The same key without a version and with one, in the destination's folders and under names that say nothing.
+    [TestCase("attachments/g1/attachments/one", "versioned/g1/v1/attachments/one", false)]
+    [TestCase("attachments/g1/attachments/one", "versioned/g1/v1/attachments/one", true)]
+    [TestCase("a", "b", false)]
+    [TestCase("a", "b", true)]
+    [TestCase("b", "a", false)]
+    [TestCase("b", "a", true)]
+    public async Task RestoreBlobs_WhenAKeyHasACopyWithAndWithoutAVersion_ShouldRestoreTheVersioned(string plain, string versioned, bool overwrite)
+    {
+        await EncryptedBlobAsync($"in/{plain}.slbk", "attachments/one", "text/plain", "old", Passphrase);
+        await EncryptedBlobAsync($"in/{versioned}.slbk", "attachments/one", "text/html", "new", Passphrase, "v1");
+        string[] args = ["restore-blobs", "--in", Path.Combine(_dir, "in")];
+
+        var run = await RunAsync(overwrite ? [.. args, "--overwrite"] : args);
+
+        run.Exit.ShouldBe(0, run.Error);
+        await AssertBlobAsync("attachments/one", "text/html", "new");
+    }
+
+    [Test]
+    public async Task RestoreBlobs_WhenAnArchiveIsCutWhereAnEntryEnds_ShouldRestoreNothing()
+    {
+        // The real cipher writes records of 1 MiB, so the first record alone is a tar that ends with a whole entry.
+        const int Record = 1_048_576;
+        var cipher = new AesGcmBackupCipher(Options);
+        using var tar = new MemoryStream();
+        long firstEntryEnd;
+        await using (var writer = new BackupArchiveWriter(tar))
+        {
+            await writer.AddFileAsync("attachments/one", "text/plain", new MemoryStream(new byte[Record - 1536]));
+            firstEntryEnd = tar.Length;
+            await writer.AddFileAsync("attachments/two", "text/plain", Text("second"));
+        }
+
+        using var encrypted = new MemoryStream();
+        await using (var encryptor = cipher.OpenEncryptor(encrypted, Passphrase))
+        {
+            await encryptor.WriteAsync(tar.ToArray());
+        }
+
+        var source = Path.Combine(_dir, "run.tar.slbk");
+        // The header, then one record: its flags and length, the bytes and the tag.
+        await File.WriteAllBytesAsync(source, encrypted.ToArray()[..(36 + 5 + Record + 16)]);
+
+        var run = await RunAsync(["restore-blobs", "--in", source], cipher: cipher);
+
+        firstEntryEnd.ShouldBe(Record);
+        run.Exit.ShouldBe(1);
+        run.Error.ShouldContain("its final record is missing");
+        (await _store.ListAsync(CancellationToken.None).CountAsync()).ShouldBe(0);
+    }
+
+    [Test]
+    public async Task RestoreBlobs_WhenTheDiskIsFull_ShouldAdviseAboutSpaceNotThePassphrase()
+    {
+        var source = Encrypted("in/run.tar.slbk", await ArchiveAsync(), Passphrase);
+        var cipher = new FailingAfterWriteCipher(() => new IOException("No space left on device"));
+
+        var run = await RunAsync(["restore-blobs", "--in", source], cipher: cipher);
+
+        run.Exit.ShouldBe(1);
+        run.Error.ShouldContain("No space left on device");
+        run.Error.ShouldContain("set SHIPLEAN_BACKUP_TEMP");
+        run.Error.ShouldNotContain("passphrase");
+    }
+
+    [TestCase("--passphrase=hunter2")]
+    [TestCase("--in", "--Passphrase=hunter2")]
+    public async Task Usage_WhenAPassphraseIsGivenAsAnArgument_ShouldNotRepeatIt(params string[] rest)
+    {
+        var run = await RunAsync(["restore-blobs", .. rest]);
+
+        run.Exit.ShouldBe(2);
+        run.Error.ShouldContain("'--passphrase=...'");
+        (run.Output + run.Error).ShouldNotContain("hunter2");
+    }
+
+    [Test]
+    public async Task Decrypt_WhenOneFileOfAFolderFails_ShouldExitOne()
+    {
+        Encrypted("in/good.slbk", Plain(10), Passphrase);
+        Encrypted("in/bad.slbk", Plain(10), OtherPassphrase);
+        var target = Path.Combine(_dir, "out");
+
+        var run = await RunAsync(["decrypt-backup", "--in", Path.Combine(_dir, "in"), "--out", target]);
+
+        run.Exit.ShouldBe(1);
+        File.Exists(Path.Combine(target, "good")).ShouldBeTrue();
+        File.Exists(Path.Combine(target, "bad")).ShouldBeFalse();
+    }
+
+    [Test]
+    public async Task Decrypt_WhenWriting_ShouldKeepThePartialFileToItsOwner()
+    {
+        var source = Encrypted("in/db.slbk", Plain(10), Passphrase);
+        var target = Path.Combine(_dir, "out");
+        var mode = default(UnixFileMode);
+        var cipher = new FailingAfterWriteCipher(() =>
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                mode = File.GetUnixFileMode(target + ".partial");
+            }
+
+            return new BackupDecryptException("cut short");
+        });
+
+        await RunAsync(["decrypt-backup", "--in", source, "--out", target], cipher: cipher);
+
+        mode.ShouldBe(UnixFileMode.UserRead | UnixFileMode.UserWrite);
     }
 
     [Test]
@@ -534,6 +818,15 @@ public class BackupCliTests
         using var envelope = new MemoryStream();
         await BackupFileEnvelope.WriteAsync(envelope, new BackupFile(key, version), contentType, Text(content), CancellationToken.None);
         Encrypted(relativePath, envelope.ToArray(), passphrase);
+    }
+
+    // A copy of a key where the destination keeps it, such as in "versioned/g1/v2".
+    private async Task<string> CopyAsync(string folder, string key, string content, string passphrase)
+    {
+        var parts = folder.Split('/');
+        var relative = $"in/{folder}/{key}.slbk";
+        await EncryptedBlobAsync(relative, key, "text/plain", content, passphrase, parts.Length == 3 ? parts[2] : null);
+        return Path.Combine(_dir, relative);
     }
 
     private Task PutAsync(string key, string contentType, string content) =>

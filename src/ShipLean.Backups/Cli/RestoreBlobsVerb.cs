@@ -1,15 +1,19 @@
 namespace ShipLean.Backups.Cli;
 
 // restore-blobs --in <folder | file.tar.slbk> [--overwrite]. Each object is decrypted fully into a temp file and read
-// before anything is put, so a bad object puts nothing. Keys already in the store are skipped unless --overwrite; of
-// the versions of one key in the folder, the newest wins. One instance does one run.
+// before anything is put, so a bad object puts nothing. Keys already in the store are skipped unless --overwrite. Of
+// the copies of one key in the folder the newest wins, and when that one can't be restored no older one is put: a later
+// run would skip the key and leave the older copy there. One instance does one run.
 internal sealed class RestoreBlobsVerb(
-    IBackupCipher cipher, IBackupFileTarget target, BackupTempFiles tempFiles, bool overwrite, TextWriter output, TextWriter error)
+    IBackupCipher cipher, IBackupFileTarget target, BackupTempFiles tempFiles, string tempSetting, bool overwrite,
+    TextWriter output, TextWriter error)
 {
     private const string ArchiveSuffix = ".tar" + CliFiles.Suffix;
 
     // The keys this run has put, each with the version it put.
     private readonly Dictionary<string, string?> _put = new(StringComparer.Ordinal);
+    // The keys whose newest copy failed, each with that copy's path.
+    private readonly Dictionary<string, string> _unrestored = new(StringComparer.Ordinal);
     private int _restored;
     private int _skipped;
     private int _failed;
@@ -49,8 +53,9 @@ internal sealed class RestoreBlobsVerb(
         }
 
         var undecrypted = 0;
-        foreach (var path in objects)
+        foreach (var copy in RestoreCopy.NewestFirst(objects))
         {
+            var path = copy.Path;
             try
             {
                 await RestoreObjectAsync(path, passphrase, cancellationToken);
@@ -58,6 +63,11 @@ internal sealed class RestoreBlobsVerb(
             catch (Exception ex) when (ex is BackupDecryptException or InvalidDataException or IOException or UnauthorizedAccessException)
             {
                 _failed++;
+                if (copy.Key is not null)
+                {
+                    _unrestored.TryAdd(copy.Key, path);
+                }
+
                 undecrypted += ex is BackupDecryptException ? 1 : 0;
                 await error.WriteLineAsync($"{path}: {ex.Message}");
                 if (ex is InvalidDataException && path.EndsWith(ArchiveSuffix, StringComparison.Ordinal))
@@ -71,12 +81,13 @@ internal sealed class RestoreBlobsVerb(
         if (undecrypted > 0)
         {
             await error.WriteLineAsync(
-                "A wrong passphrase and a damaged file look the same. Each generation (g1, g2, ...) has its own passphrase: run once for each, oldest first, with --overwrite after the first. Download a damaged file again.");
+                "A wrong passphrase and a damaged file look the same. Download a damaged file again and run the command again. Each generation (g1, g2, ...) has its own passphrase: run once for each, newest first, without --overwrite. Get every file of a folder restored before going on with an older one: a file that is in the store is skipped, not compared.");
         }
 
         if (_failed > undecrypted)
         {
-            await error.WriteLineAsync("Fix what the messages name, then run again with --overwrite so that no older version of a file stays.");
+            await error.WriteLineAsync(
+                $"Fix what the messages name (for a full disk, free space or set {tempSetting} to a folder with room), then run the command again without --overwrite: it skips what is in the store and tries the rest again.");
         }
 
         return _failed == 0 ? 0 : 1;
@@ -91,11 +102,18 @@ internal sealed class RestoreBlobsVerb(
             // The cipher has proved the archive whole; this proves every entry good before the first one is put.
             await new BackupArchiveReader(plain).CheckAsync(cancellationToken);
         }
-        catch (Exception ex) when (ex is BackupDecryptException or InvalidDataException or IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is BackupDecryptException or InvalidDataException)
         {
             await error.WriteLineAsync($"{path}: {ex.Message}");
             await error.WriteLineAsync(
                 "Nothing was restored. Check that the passphrase is the one of the generation in the file's name, download the file again, or take another backup's file.");
+            return 1;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            await error.WriteLineAsync($"{path}: {ex.Message}");
+            await error.WriteLineAsync(
+                $"Nothing was restored. Fix what the message names (for a full disk, free space or set {tempSetting} to a folder with room), then run the command again.");
             return 1;
         }
 
@@ -122,7 +140,7 @@ internal sealed class RestoreBlobsVerb(
     }
 
     private Task ReportAsync() =>
-        output.WriteLineAsync($"Restored {_restored}, skipped {_skipped} (already in the store), failed {_failed}.");
+        output.WriteLineAsync($"Restored {_restored}, skipped {_skipped} (already in the store, not compared), failed {_failed}.");
 
     private async Task DecryptAsync(string path, FileStream plain, string passphrase, CancellationToken cancellationToken)
     {
@@ -147,16 +165,26 @@ internal sealed class RestoreBlobsVerb(
     {
         var (key, version) = (file.Key, file.Version);
         var mine = _put.TryGetValue(key, out var previous);
-        var otherVersion = mine && (previous is not null || version is not null);
+
+        // What this run put is compared by version, with or without --overwrite; no version sorts oldest.
+        if (mine && string.CompareOrdinal(version, previous) <= 0)
+        {
+            _skipped++;
+            return;
+        }
+
         try
         {
-            // What this run put is compared by version, with or without --overwrite; no version sorts oldest.
-            var skip = otherVersion
-                ? string.CompareOrdinal(version, previous) <= 0
-                : !overwrite && await target.ExistsAsync(key, cancellationToken);
-            if (skip)
+            if (!mine && !overwrite && await target.ExistsAsync(key, cancellationToken))
             {
                 _skipped++;
+                return;
+            }
+
+            if (!mine && _unrestored.TryGetValue(key, out var newer))
+            {
+                await error.WriteLineAsync(
+                    $"{path}: not restored: it is an older copy of '{key}', and the newer {newer} could not be restored. Get that one restored (download it again, or use its generation's passphrase), or take it out of the folder to restore this older copy instead.");
                 return;
             }
 
@@ -165,12 +193,13 @@ internal sealed class RestoreBlobsVerb(
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             _failed++;
+            _unrestored.TryAdd(key, path);
             await error.WriteLineAsync($"{path}: the blob store refused '{key}': {ex.GetType().Name}: {ex.Message}");
             return;
         }
 
         _put[key] = version;
-        if (otherVersion)
+        if (mine)
         {
             _skipped++;
         }

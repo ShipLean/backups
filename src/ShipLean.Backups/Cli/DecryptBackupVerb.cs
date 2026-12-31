@@ -30,11 +30,16 @@ internal sealed class DecryptBackupVerb(IBackupCipher cipher)
             }
         }
 
-        if (failed > 0)
+        if (undecrypted > 0)
         {
-            await error.WriteLineAsync(undecrypted > 0
-                ? "A wrong passphrase and a damaged file look the same. Use the passphrase of the generation in the file's name (g1, g2, ...), or download the file again, and run again with another --out."
-                : "Fix what the message names, then run again for the files that failed, with another --out.");
+            await error.WriteLineAsync(
+                "A wrong passphrase and a damaged file look the same. Use the passphrase of the generation in the file's name (g1, g2, ...), or download the file again, and run again with another --out.");
+        }
+
+        if (failed > undecrypted)
+        {
+            await error.WriteLineAsync(
+                "Fix what the messages name (for a full disk, free space or choose an --out on another disk), then run again for the files that failed, with another --out.");
         }
 
         return failed == 0 ? 0 : 1;
