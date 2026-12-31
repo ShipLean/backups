@@ -306,11 +306,11 @@ public class BackupJobRetentionTests
     {
         using var job = new JobHarness();
         var first = await job.RunAsync(JobHarness.Config());
+        await job.RunAsync(JobHarness.Config());
         await job.RunAsync(JobHarness.Config(prefix: "elsewhere/"), destinationId: new string('b', 64));
+        // The run that prunes must not be a success here, or it would be the newest one itself.
         job.Store.ThrowOn(nameof(IBackupRunStore.SucceedAsync), new InvalidOperationException("The store is gone."));
 
-        await job.RunAsync(JobHarness.Config(keep: 1));
-        job.Store.Recover(nameof(IBackupRunStore.SucceedAsync));
         await job.RunAsync(JobHarness.Config(keep: 1));
 
         job.Row(first.Id).PrunedAt.ShouldNotBeNull();
