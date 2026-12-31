@@ -158,6 +158,23 @@ public class BackupJobFolderDestinationTests
     }
 
     [Test]
+    public async Task Run_WhenTheDriveWasAwayDuringTheFirstUpload_ShouldRunOnceItIsBack()
+    {
+        using var job = new JobHarness();
+        using var drive = new JobDrive(job);
+        job.Destination.Putting = _ => drive.Away();
+        job.Destination.Stored = _ => drive.Back();
+        var first = await job.RunAsync(drive.Config);
+        job.Destination.Recover();
+
+        var second = await job.RunAsync(drive.Config);
+
+        first.State.ShouldBe(BackupRunState.Failed);
+        second.State.ShouldBe(BackupRunState.Succeeded);
+        drive.OnTheDrive().ShouldHaveSingleItem();
+    }
+
+    [Test]
     public async Task Run_WhenTheSecondDriveCheckCannotBeMade_ShouldLeaveTheObjectUnrecordedAndLogItsKey()
     {
         using var job = new JobHarness();

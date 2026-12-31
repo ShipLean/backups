@@ -22,6 +22,8 @@ internal sealed class JobDestination(IBackupDestination behind) : IBackupDestina
     // Runs once an object is stored.
     public Action<string> Stored { get; set; } = _ => { };
 
+    public Action<string> Checking { get; set; } = _ => { };
+
     public Action<string> Deleting { get; set; } = _ => { };
 
     public Action<string> Listing { get; set; } = _ => { };
@@ -33,6 +35,7 @@ internal sealed class JobDestination(IBackupDestination behind) : IBackupDestina
     {
         Putting = _ => { };
         Stored = _ => { };
+        Checking = _ => { };
         Deleting = _ => { };
         Listing = _ => { };
         Hidden = _ => false;
@@ -46,7 +49,11 @@ internal sealed class JobDestination(IBackupDestination behind) : IBackupDestina
         Stored(key);
     }
 
-    public Task<bool> ExistsAsync(string key, CancellationToken cancellationToken) => Behind.ExistsAsync(key, cancellationToken);
+    public Task<bool> ExistsAsync(string key, CancellationToken cancellationToken)
+    {
+        Checking(key);
+        return Behind.ExistsAsync(key, cancellationToken);
+    }
 
     public async Task DeleteAsync(string key, CancellationToken cancellationToken)
     {

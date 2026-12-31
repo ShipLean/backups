@@ -322,21 +322,14 @@ public class BackupJobRetentionTests
     {
         using var job = new JobHarness { Files = await FilesAsync(Removing, "a") };
         var first = await job.RunAsync(JobHarness.Config(keep: 1, files: true));
-        job.Destination.Stored = key =>
+        job.Destination.Checking = key =>
         {
-            if (!key.Contains("attachments", StringComparison.Ordinal))
+            if (how == "unreadable")
             {
-                return;
+                throw new BackupDestinationException("It can't be read.");
             }
 
-            if (how == "gone")
-            {
-                job.Inner.DeleteAsync(job.Destination.Puts[^2], CancellationToken.None).IsCompletedSuccessfully.ShouldBeTrue();
-            }
-            else
-            {
-                job.Inner.Fail(BackupProbeResult.ReadStep);
-            }
+            job.Inner.DeleteAsync(key, CancellationToken.None).IsCompletedSuccessfully.ShouldBeTrue();
         };
 
         var second = await job.RunAsync(JobHarness.Config(keep: 1, files: true, generation: 2));

@@ -152,8 +152,9 @@ internal sealed partial class BackupJob(
     }
 
     // A network drive that isn't mounted leaves an empty folder, and a backup into it would fill the local disk and report
-    // success. The drive is gone when the log has a backup here since the settings were saved, it is missing and there is
-    // no other but this run's own. Saving the settings again accepts an empty folder.
+    // success. The drive is gone when the log has a complete backup here since the settings were saved, it is missing and
+    // there is no other but this run's own. A failed run doesn't count: its object may never have been on the drive, and
+    // every later run would fail on a healthy one. Saving the settings again accepts an empty folder.
     private async Task<bool> IsDriveGoneAsync(
         BackupRun run, BackupConfig snapshot, IBackupDestination destination, string own, CancellationToken cancellationToken)
     {
@@ -163,7 +164,8 @@ internal sealed partial class BackupJob(
         }
 
         var earlier = await store.NewestAsync(
-            r => r.Id != run.Id && r.DestinationId == run.DestinationId && r.DatabaseObjectKey is not null && r.PrunedAt is null,
+            r => r.Id != run.Id && r.State == BackupRunState.Succeeded && r.DestinationId == run.DestinationId
+                && r.DatabaseObjectKey is not null && r.PrunedAt is null,
             snapshot.UpdatedAt,
             cancellationToken);
         if (earlier?.DatabaseObjectKey is not { } key || await destination.ExistsAsync(key, cancellationToken))

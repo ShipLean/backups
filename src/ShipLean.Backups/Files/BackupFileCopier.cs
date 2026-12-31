@@ -110,7 +110,6 @@ public sealed partial class BackupFileCopier(
         }
 
         // Older versions go only once the newer ones are seen to be there.
-        uploaded.ExceptWith(older);
         await CheckStoredAsync(destination, string.Create(CultureInfo.InvariantCulture, $"{layout}g{generation}/"), uploaded, cancellationToken);
         removed += await DeleteAsync(destination, older, cancellationToken);
         return new FileCopyResult(copied, bytes, missing, removed);
