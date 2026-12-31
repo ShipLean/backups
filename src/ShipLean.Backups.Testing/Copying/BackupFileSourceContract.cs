@@ -4,8 +4,9 @@ using System.Text.RegularExpressions;
 namespace ShipLean.Backups.Testing.Copying;
 
 // Behaviour every IBackupFileSource must have. A subclass supplies the source and the app's own ways to change what it
-// reads. A source without versions, or one whose files are never deleted, says so with HasVersions and HasDeletes; its
-// tests then check that it gives no versions and names no deleted key. An app whose keys or content types are narrower
+// reads. A source without versions, or one whose files are never deleted, says so with HasVersions and HasDeletes; the
+// tests then check that it gives no versions and names no deleted key, and those of a case it doesn't have are reported
+// as ignored, with the reason. An app whose keys or content types are narrower
 // than the ones used here overrides NewKey, LongerKey, ContentType and OtherContentType.
 [TestFixture]
 public abstract partial class BackupFileSourceContract
@@ -62,11 +63,12 @@ public abstract partial class BackupFileSourceContract
     [Test]
     public async Task List_WhenAFileIsReplaced_ShouldGiveALaterVersion()
     {
+        IgnoreWithoutVersions();
         var key = NewKey();
         await AddAsync(key, Bytes("0"), ContentType);
         var versions = new List<string?> { await VersionAsync(key) };
 
-        for (var i = 1; HasVersions && i <= 11; i++)
+        for (var i = 1; i <= 11; i++)
         {
             await ReplaceAsync(key, Bytes($"{i}"), ContentType);
             versions.Add(await VersionAsync(key));
@@ -93,13 +95,18 @@ public abstract partial class BackupFileSourceContract
     [Test]
     public async Task ListDeleted_WhenReadAgain_ShouldStillNameTheKey()
     {
+        if (!HasDeletes)
+        {
+            Assert.Ignore("HasDeletes is false: no file of this source is deleted.");
+        }
+
         var (_, deleted) = await AddTwoAndDeleteOneAsync();
         var first = await ListDeletedAsync();
 
         var second = await ListDeletedAsync();
 
-        first.Contains(deleted).ShouldBe(HasDeletes);
-        second.Contains(deleted).ShouldBe(HasDeletes);
+        first.ShouldContain(deleted);
+        second.ShouldContain(deleted);
     }
 
     [Test]
@@ -146,22 +153,18 @@ public abstract partial class BackupFileSourceContract
     [Test]
     public async Task Open_WhenReplacedAfterTheListing_ShouldGiveTheNewBytesAndTheirVersion()
     {
+        IgnoreWithoutVersions();
         var key = NewKey();
-        var expected = Binary(2);
-        var type = ContentType;
-        await AddAsync(key, new MemoryStream(expected), type);
+        await AddAsync(key, new MemoryStream(Binary(2)), ContentType);
         var before = await VersionAsync(key);
-        if (HasVersions)
-        {
-            (expected, type) = (Binary(3), OtherContentType);
-            await ReplaceAsync(key, new MemoryStream(expected), type);
-        }
+        var expected = Binary(3);
+        await ReplaceAsync(key, new MemoryStream(expected), OtherContentType);
 
         var opened = await OpenAsync(key);
 
         opened.Content.ShouldBe(expected);
-        (opened.ContentType, opened.Version).ShouldBe((type, await VersionAsync(key)));
-        (opened.Version != before).ShouldBe(HasVersions);
+        (opened.ContentType, opened.Version).ShouldBe((OtherContentType, await VersionAsync(key)));
+        opened.Version.ShouldNotBe(before);
     }
 
     // The bucket may still hold the old version: a new file under the same or an earlier one would never be copied.
@@ -169,36 +172,58 @@ public abstract partial class BackupFileSourceContract
     [Test]
     public async Task List_WhenADeletedKeyComesBack_ShouldGiveALaterVersion()
     {
-        var key = NewKey();
-        await AddAsync(key, Bytes("first"), ContentType);
-        if (HasVersions)
+        IgnoreWithoutVersions();
+        if (!HasDeletes || !ReusesDeletedKeys)
         {
-            await ReplaceAsync(key, Bytes("second"), ContentType);
+            Assert.Ignore("HasDeletes or ReusesDeletedKeys is false: no deleted key of this source comes back.");
         }
 
+        var key = NewKey();
+        await AddAsync(key, Bytes("first"), ContentType);
+        await ReplaceAsync(key, Bytes("second"), ContentType);
         var old = await VersionAsync(key);
-        var comesBack = HasVersions && HasDeletes && ReusesDeletedKeys;
-        if (comesBack)
-        {
-            await DeleteAsync(key);
-            await AddAsync(key, Bytes("third"), ContentType);
-        }
+        await DeleteAsync(key);
+        await AddAsync(key, Bytes("third"), ContentType);
 
         var version = await VersionAsync(key);
 
         IsRightVersion(version).ShouldBeTrue();
-        (string.CompareOrdinal(old, version) < 0).ShouldBe(comesBack);
+        string.CompareOrdinal(old, version).ShouldBeLessThan(0);
     }
 
     [Test]
     public async Task Open_WhenTheKeyIsNotThere_ShouldBeNull()
     {
+        await AddAsync(NewKey(), Bytes("one"), ContentType);
+
+        var opened = await Source.OpenAsync(NewKey(), CancellationToken.None);
+
+        opened.ShouldBeNull();
+    }
+
+    [Test]
+    public async Task Open_WhenOnlyALongerKeyIsThere_ShouldBeNull()
+    {
         var key = NewKey();
-        await AddAsync(LongerKey(key) ?? NewKey(), Bytes("one"), ContentType);
+        var longer = LongerKey(key);
+        if (longer is null)
+        {
+            Assert.Ignore("LongerKey is null: no key of this app starts with another.");
+        }
+
+        await AddAsync(longer, Bytes("one"), ContentType);
 
         var opened = await Source.OpenAsync(key, CancellationToken.None);
 
         opened.ShouldBeNull();
+    }
+
+    private void IgnoreWithoutVersions()
+    {
+        if (!HasVersions)
+        {
+            Assert.Ignore("HasVersions is false: this source gives no versions.");
+        }
     }
 
     private bool IsRightVersion(string? version) =>

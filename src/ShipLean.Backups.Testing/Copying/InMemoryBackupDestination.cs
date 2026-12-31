@@ -16,16 +16,16 @@ public sealed class InMemoryBackupDestination : IBackupDestination
     // BackupProbeResult.WriteStep, ReadStep or DeleteStep.
     public void Fail(string step)
     {
-        if (!Steps.Contains(step, StringComparer.Ordinal))
-        {
-            throw new ArgumentOutOfRangeException(nameof(step), step, "Expected write, read or delete.");
-        }
-
+        CheckStepName(step);
         _failing[step] = true;
     }
 
     // Lets the step work again.
-    public void StopFailing(string step) => _failing.TryRemove(step, out _);
+    public void StopFailing(string step)
+    {
+        CheckStepName(step);
+        _failing.TryRemove(step, out _);
+    }
 
     // The bytes stored at key; KeyNotFoundException when it holds nothing.
     public byte[] Read(string key) => _objects[key];
@@ -116,6 +116,14 @@ public sealed class InMemoryBackupDestination : IBackupDestination
         }
 
         return new BackupProbeResult(false, step, message);
+    }
+
+    private static void CheckStepName(string step)
+    {
+        if (!Steps.Contains(step, StringComparer.Ordinal))
+        {
+            throw new ArgumentOutOfRangeException(nameof(step), step, "Expected write, read or delete.");
+        }
     }
 
     private void Check(string step, string key)

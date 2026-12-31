@@ -13,13 +13,8 @@ public abstract class BackupDestinationContract
     // that doesn't exist won't do for S3, where HEAD on it reads as a missing key).
     protected abstract IBackupDestination CreateUnreachable();
 
-    // IBackupDestination can't read an object back. A subclass that has its own way says so and gives the bytes, and
-    // the tests then compare them and not only the size.
-    protected virtual bool CanReadBack => false;
-
-    // Only called when CanReadBack.
-    protected virtual Task<byte[]> ReadBackAsync(IBackupDestination destination, string key) =>
-        throw new NotSupportedException("Override ReadBackAsync when CanReadBack is true.");
+    // The bytes stored at key, read the subclass's own way: IBackupDestination can't read an object back.
+    protected abstract Task<byte[]> ReadBackAsync(IBackupDestination destination, string key);
 
     [Test]
     public async Task Put_WhenExistsChecked_ShouldBeTrue()
@@ -98,8 +93,7 @@ public abstract class BackupDestinationContract
         await destination.PutAsync(key, new MemoryStream(content), CancellationToken.None);
 
         (await ListAsync(destination, key)).ShouldBe([new BackupObject(key, content.Length)]);
-        var stored = CanReadBack ? await ReadBackAsync(destination, key) : content;
-        stored.ShouldBe(content);
+        (await ReadBackAsync(destination, key)).ShouldBe(content);
     }
 
     [Test]

@@ -25,10 +25,12 @@ public class GatedStreamTests
         var waiting = gated.ReadAsync(new byte[1], cancel.Token).AsTask();
         await gated.Paused;
 
+        // A read that ignores the token is released after a while, so the test fails and doesn't hang.
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await using var release = limit.Token.Register(gated.Release);
         await cancel.CancelAsync();
-        // Released afterwards, so a read that ignores the token ends instead of hanging the test.
-        gated.Release();
 
         await Should.ThrowAsync<OperationCanceledException>(() => waiting);
+        limit.IsCancellationRequested.ShouldBeFalse();
     }
 }

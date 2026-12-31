@@ -27,7 +27,9 @@ public sealed class GatedStream : ForwardOnlyStream
         }
 
         _paused.TrySetResult();
-        await await Task.WhenAny(_release.Task, Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken));
+        await Task.WhenAny(_release.Task, Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken));
+        // A cancel wins also when a release comes just after it.
+        cancellationToken.ThrowIfCancellationRequested();
         return 0;
     }
 

@@ -59,8 +59,25 @@ public abstract class BackupFileTargetContract
     public async Task Exists_WhenTheKeyIsUnknown_ShouldBeFalse()
     {
         var target = Create();
+        await target.PutAsync(NewKey(), new MemoryStream(Binary(4, 10)), ContentType, CancellationToken.None);
+
+        var exists = await target.ExistsAsync(NewKey(), CancellationToken.None);
+
+        exists.ShouldBeFalse();
+    }
+
+    [Test]
+    public async Task Exists_WhenOnlyALongerKeyExists_ShouldBeFalse()
+    {
+        var target = Create();
         var key = NewKey();
-        await target.PutAsync(LongerKey(key) ?? NewKey(), new MemoryStream(Binary(4, 10)), ContentType, CancellationToken.None);
+        var longer = LongerKey(key);
+        if (longer is null)
+        {
+            Assert.Ignore("LongerKey is null: no key of this app starts with another.");
+        }
+
+        await target.PutAsync(longer, new MemoryStream(Binary(4, 10)), ContentType, CancellationToken.None);
 
         var exists = await target.ExistsAsync(key, CancellationToken.None);
 

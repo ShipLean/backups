@@ -56,6 +56,14 @@ public class InMemoryBackupDestinationTests
         Should.Throw<ArgumentOutOfRangeException>(() => destination.Fail("list"));
     }
 
+    [Test]
+    public void StopFailing_WhenTheStepIsUnknown_ShouldThrow()
+    {
+        var destination = new InMemoryBackupDestination();
+
+        Should.Throw<ArgumentOutOfRangeException>(() => destination.StopFailing("list"));
+    }
+
     // The call that the step stands for.
     private static Task CallAsync(InMemoryBackupDestination destination, string step) => step switch
     {
