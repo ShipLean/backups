@@ -2,8 +2,9 @@ using System.Runtime.InteropServices;
 
 namespace ShipLean.Backups.Cli;
 
-// Turns the first Ctrl+C, termination signal or hangup (a closed terminal) into a cancelled token, so that temporary and .partial files are removed
-// on the way out. A second one ends the process as usual, for a store that doesn't heed the token.
+// Turns the first Ctrl+C, termination signal or hangup (a closed terminal) into a cancelled token, so that temporary and
+// .partial files are removed on the way out. A second one ends the process as usual, for a store that doesn't heed the
+// token.
 internal sealed class StopSignals : IDisposable
 {
     private readonly CancellationTokenSource _source;
@@ -29,7 +30,8 @@ internal sealed class StopSignals : IDisposable
         _source.Dispose();
     }
 
-    private void Stop(PosixSignalContext context)
+    // What each signal calls.
+    public void Stop(PosixSignalContext context)
     {
         context.Cancel = !_source.IsCancellationRequested;
         _source.Cancel();

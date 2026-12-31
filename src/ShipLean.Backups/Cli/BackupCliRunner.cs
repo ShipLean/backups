@@ -45,7 +45,7 @@ internal static class BackupCliRunner
         {
             await error.WriteLineAsync(decrypt
                 ? "Stopped before the end. Files already reported as decrypted are whole; for the rest, run again with another --out."
-                : "Stopped before the end. Run the command again without --overwrite: it skips what is in the store and restores the rest.");
+                : "Stopped before the end. Run the same command again to restore the rest.");
             return 1;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -63,8 +63,8 @@ internal static class BackupCliRunner
         The passphrase is read from {passphraseKey}, or from one line of standard input.
         restore-blobs puts into the blob store that {options.TargetSettings} select.
         --overwrite replaces files that are in the store already, newer ones included.
-        With several passphrase generations, run restore-blobs once for each, newest first, without --overwrite.
         Download with the destination's folders kept: they tell restore-blobs which copy of a file is the newest.
+        With several passphrase generations, keep them in one folder and run the same command once for each passphrase.
         """;
 
     private static async Task<int> RestoreAsync(
@@ -87,7 +87,7 @@ internal static class BackupCliRunner
         try
         {
             var tempFiles = new BackupTempFiles(options.Options, configuration, TimeProvider.System);
-            return await new RestoreBlobsVerb(cipher, target, tempFiles, $"{options.Options.SettingsPrefix}TEMP", arguments.Overwrite, output, error)
+            return await new RestoreBlobsVerb(cipher, target, tempFiles, options.Options, arguments.Overwrite, output, error)
                 .RunAsync(arguments.In, passphrase, cancellationToken);
         }
         finally

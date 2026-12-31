@@ -3,9 +3,11 @@ namespace ShipLean.Backups.Cli;
 // restore-blobs --in <folder | file.tar.slbk> [--overwrite]. Each object is decrypted fully into a temp file and read
 // before anything is put, so a bad object puts nothing. Keys already in the store are skipped unless --overwrite. Of
 // the copies of one key in the folder the newest wins, and when that one can't be restored no older one is put: a later
-// run would skip the key and leave the older copy there. One instance does one run.
+// run would skip the key and leave the older copy there. After a failure the advice is to run the same command again: a
+// run without --overwrite after one with it would skip the files the first one didn't get to replace. One instance does
+// one run.
 internal sealed class RestoreBlobsVerb(
-    IBackupCipher cipher, IBackupFileTarget target, BackupTempFiles tempFiles, string tempSetting, bool overwrite,
+    IBackupCipher cipher, IBackupFileTarget target, BackupTempFiles tempFiles, BackupsOptions options, bool overwrite,
     TextWriter output, TextWriter error)
 {
     private const string ArchiveSuffix = ".tar" + CliFiles.Suffix;
@@ -17,6 +19,9 @@ internal sealed class RestoreBlobsVerb(
     private int _restored;
     private int _skipped;
     private int _failed;
+    private bool _heldBack;
+
+    private string DiskAdvice => $"If a disk is full, free space, or set {options.SettingsPrefix}TEMP to a folder with room.";
 
     public async Task<int> RunAsync(string input, string passphrase, CancellationToken cancellationToken)
     {
@@ -52,8 +57,23 @@ internal sealed class RestoreBlobsVerb(
             return 2;
         }
 
+        // A whole destination may be downloaded, and its database dumps aren't files to restore here.
+        var names = new BackupObjectNames(options);
+        var files = objects.Where(path => !RestoreCopy.IsDatabase(names, path)).ToList();
+        if (files.Count < objects.Count)
+        {
+            await output.WriteLineAsync($"Left {objects.Count - files.Count} database backups alone: decrypt-backup gives a database back.");
+        }
+
+        if (files.Count == 0)
+        {
+            await error.WriteLineAsync($"{folder}: it holds database backups only, so there was nothing to restore.");
+            return 2;
+        }
+
         var undecrypted = 0;
-        foreach (var copy in RestoreCopy.NewestFirst(objects))
+        var diskFailed = false;
+        foreach (var copy in RestoreCopy.NewestFirst(files))
         {
             var path = copy.Path;
             try
@@ -69,6 +89,7 @@ internal sealed class RestoreBlobsVerb(
                 }
 
                 undecrypted += ex is BackupDecryptException ? 1 : 0;
+                diskFailed |= ex is IOException;
                 await error.WriteLineAsync($"{path}: {ex.Message}");
                 if (ex is InvalidDataException && path.EndsWith(ArchiveSuffix, StringComparison.Ordinal))
                 {
@@ -78,19 +99,33 @@ internal sealed class RestoreBlobsVerb(
         }
 
         await ReportAsync();
+        await AdviseAsync(undecrypted, diskFailed);
+        return _failed == 0 ? 0 : 1;
+    }
+
+    private async Task AdviseAsync(int undecrypted, bool diskFailed)
+    {
         if (undecrypted > 0)
         {
-            await error.WriteLineAsync(
-                "A wrong passphrase and a damaged file look the same. Download a damaged file again and run the command again. Each generation (g1, g2, ...) has its own passphrase: run once for each, newest first, without --overwrite. Get every file of a folder restored before going on with an older one: a file that is in the store is skipped, not compared.");
+            await error.WriteLineAsync($"{undecrypted} files could not be decrypted: they need another passphrase, or they are damaged.");
+            await error.WriteLineAsync("- Files of another generation (g1, g2, ...): run the same command again with that generation's passphrase. They fail in every other run.");
+            await error.WriteLineAsync("- A damaged file: download it again and run the same command again, before you restore a folder of an older generation.");
         }
 
         if (_failed > undecrypted)
         {
-            await error.WriteLineAsync(
-                $"Fix what the messages name (for a full disk, free space or set {tempSetting} to a folder with room), then run the command again without --overwrite: it skips what is in the store and tries the rest again.");
+            await error.WriteLineAsync("Fix the errors above, then run the same command again.");
         }
 
-        return _failed == 0 ? 0 : 1;
+        if (diskFailed)
+        {
+            await error.WriteLineAsync(DiskAdvice);
+        }
+
+        if (_heldBack)
+        {
+            await error.WriteLineAsync("An older copy is restored only once the newer one is out of the folder. Take it out only if you can't get it back.");
+        }
     }
 
     private async Task<int> RestoreArchiveAsync(string path, string passphrase, CancellationToken cancellationToken)
@@ -113,7 +148,8 @@ internal sealed class RestoreBlobsVerb(
         {
             await error.WriteLineAsync($"{path}: {ex.Message}");
             await error.WriteLineAsync(
-                $"Nothing was restored. Fix what the message names (for a full disk, free space or set {tempSetting} to a folder with room), then run the command again.");
+                "Nothing was restored. Fix the error above, then run the same command again.");
+            await error.WriteLineAsync(DiskAdvice);
             return 1;
         }
 
@@ -133,14 +169,14 @@ internal sealed class RestoreBlobsVerb(
             "The database and any folders in the archive were not restored: decrypt-backup gives them as a .tar file.");
         if (_failed > 0)
         {
-            await error.WriteLineAsync("Fix what the messages name, then run the command again.");
+            await error.WriteLineAsync("Fix the errors above, then run the same command again.");
         }
 
         return _failed == 0 ? 0 : 1;
     }
 
     private Task ReportAsync() =>
-        output.WriteLineAsync($"Restored {_restored}, skipped {_skipped} (already in the store, not compared), failed {_failed}.");
+        output.WriteLineAsync($"Restored {_restored}, skipped {_skipped} (already in the store; not checked for being older), failed {_failed}.");
 
     private async Task DecryptAsync(string path, FileStream plain, string passphrase, CancellationToken cancellationToken)
     {
@@ -183,8 +219,8 @@ internal sealed class RestoreBlobsVerb(
 
             if (!mine && _unrestored.TryGetValue(key, out var newer))
             {
-                await error.WriteLineAsync(
-                    $"{path}: not restored: it is an older copy of '{key}', and the newer {newer} could not be restored. Get that one restored (download it again, or use its generation's passphrase), or take it out of the folder to restore this older copy instead.");
+                _heldBack = true;
+                await error.WriteLineAsync($"{path}: not restored, because the newer copy {newer} failed.");
                 return;
             }
 

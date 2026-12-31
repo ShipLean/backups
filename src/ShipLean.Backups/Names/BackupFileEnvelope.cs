@@ -41,7 +41,7 @@ public static class BackupFileEnvelope
         if (await input.ReadAtLeastAsync(magic, magic.Length, throwOnEndOfStream: false, cancellationToken) < magic.Length
             || !magic.AsSpan().SequenceEqual(Magic))
         {
-            throw new InvalidDataException("This is not a file envelope: the SLBLOB1 header is missing.");
+            throw new InvalidDataException("This is not one of the app's files: the SLBLOB1 header is missing.");
         }
 
         var line = new List<byte>();
