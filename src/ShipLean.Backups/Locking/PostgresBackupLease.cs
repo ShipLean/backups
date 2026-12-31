@@ -9,7 +9,7 @@ internal sealed class PostgresBackupLease : IBackupLease
 {
     private readonly NpgsqlConnection _connection;
     private readonly TimeProvider _clock;
-    private readonly TimeSpan _checkInterval;
+    private readonly BackupLeaseTimes _times;
     // One command at a time: the loss check and EnsureHeldAsync share the connection. Never disposed, so that a call
     // that comes as the lease is released gets its turn and is told so.
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -19,11 +19,11 @@ internal sealed class PostgresBackupLease : IBackupLease
     private int _released;
     private bool _closed;
 
-    public PostgresBackupLease(NpgsqlConnection connection, TimeProvider clock, TimeSpan checkInterval)
+    public PostgresBackupLease(NpgsqlConnection connection, TimeProvider clock, BackupLeaseTimes times)
     {
         _connection = connection;
         _clock = clock;
-        _checkInterval = checkInterval;
+        _times = times;
         Lost = _lost.Token;
         _checks = CheckEveryIntervalAsync();
     }
@@ -35,7 +35,7 @@ internal sealed class PostgresBackupLease : IBackupLease
     {
         try
         {
-            await CheckHeldAsync(cancellationToken);
+            await CheckInTimeAsync(cancellationToken);
         }
         catch (BackupLeaseLostException)
         {
@@ -61,6 +61,25 @@ internal sealed class PostgresBackupLease : IBackupLease
     }
 
     private bool IsOpen => _connection.FullState == ConnectionState.Open;
+
+    // No answer within the limit counts as lost. The check is then left to end by itself, and closing waits for it.
+    private async Task CheckInTimeAsync(CancellationToken cancellationToken)
+    {
+        var check = CheckHeldAsync(cancellationToken);
+        using var answered = new CancellationTokenSource();
+        if (await Task.WhenAny(check, Task.Delay(_times.CheckLimit, _clock, answered.Token)) == check)
+        {
+            await answered.CancelAsync();
+            await check;
+            return;
+        }
+
+        _ = IgnoreAsync(check);
+        throw new BackupLeaseLostException("The backup lease was lost: the database did not answer in time.");
+    }
+
+    // Whatever a check left behind still runs into has been answered already.
+    private static async Task IgnoreAsync(Task late) => await late.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
 
     // Throws BackupLeaseLostException unless this connection still holds the lock. An error that leaves the connection
     // open passes through.
@@ -127,7 +146,7 @@ internal sealed class PostgresBackupLease : IBackupLease
         {
             while (true)
             {
-                await Task.Delay(_checkInterval, _clock, _stop.Token);
+                await Task.Delay(_times.CheckInterval, _clock, _stop.Token);
                 await EnsureHeldAsync(_stop.Token);
             }
         }

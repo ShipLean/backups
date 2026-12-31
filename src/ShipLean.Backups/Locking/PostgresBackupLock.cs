@@ -31,7 +31,7 @@ public sealed class PostgresBackupLock : IBackupLock
             await connection.OpenAsync(cancellationToken);
             if (await BackupAdvisoryLock.AskAsync(BackupAdvisoryLock.TrySql, connection, cancellationToken))
             {
-                lease = new PostgresBackupLease(connection, _clock, _times.CheckInterval);
+                lease = new PostgresBackupLease(connection, _clock, _times);
             }
 
             return lease;

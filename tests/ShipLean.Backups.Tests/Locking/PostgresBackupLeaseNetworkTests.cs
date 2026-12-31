@@ -20,6 +20,7 @@ public class PostgresBackupLeaseNetworkTests
     {
         var times = new BackupLeaseTimes(
             CheckInterval: TimeSpan.FromSeconds(1),
+            CheckLimit: TimeSpan.FromSeconds(4),
             CommandTimeout: TimeSpan.FromSeconds(1),
             ConnectTimeout: TimeSpan.FromSeconds(1),
             CancellationWait: TimeSpan.FromMilliseconds(500),
@@ -40,6 +41,39 @@ public class PostgresBackupLeaseNetworkTests
         finally
         {
             // First, so that nothing is left waiting for an answer.
+            proxy.Dispose();
+            await lease.DisposeAsync();
+        }
+    }
+
+    // As when the host name can't be looked up either: Npgsql then waits for far longer than its own limits say.
+    [Test]
+    public async Task Lease_WhenACheckHangs_ShouldSignalLostAtTheChecksOwnLimit()
+    {
+        var times = BackupLeaseTimes.Default with
+        {
+            CheckInterval = TimeSpan.FromSeconds(1),
+            CheckLimit = TimeSpan.FromSeconds(1),
+            CommandTimeout = TimeSpan.FromMinutes(10),
+        };
+        var proxy = TcpProxy.To(_database.ConnectionString);
+        var throughProxy = proxy.Through(_database.ConnectionString);
+        var lease = (await new PostgresBackupLock(() => throughProxy, TimeProvider.System, times).TryTakeAsync(default)).ShouldNotBeNull();
+        try
+        {
+            var lost = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using var registration = lease.Lost.Register(() => lost.TrySetResult());
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            await using var onLimit = limit.Token.Register(() => lost.TrySetCanceled());
+
+            proxy.GoSilent();
+
+            // Throws when the time is up and nothing has noticed.
+            await lost.Task;
+            await Should.ThrowAsync<BackupLeaseLostException>(() => lease.EnsureHeldAsync(default));
+        }
+        finally
+        {
             proxy.Dispose();
             await lease.DisposeAsync();
         }
@@ -77,7 +111,7 @@ public class PostgresBackupLeaseNetworkTests
     {
         var times = BackupLeaseTimes.Default;
 
-        times.LongestSilence.ShouldBe(times.CheckInterval + times.CommandTimeout + (2 * times.ConnectTimeout) + times.CancellationWait);
+        times.LongestSilence.ShouldBe(times.CheckInterval + times.CheckLimit);
         times.LongestSilence.ShouldBeLessThan(times.IdleLimit);
     }
 
