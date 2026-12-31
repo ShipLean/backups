@@ -56,6 +56,8 @@ public sealed class InMemoryBackupLock : IBackupLock
         private readonly InMemoryBackupLock _owner;
         private readonly CancellationTokenSource _lost = new();
 
+        private bool _disposed;
+
         public Lease(InMemoryBackupLock owner)
         {
             _owner = owner;
@@ -68,6 +70,7 @@ public sealed class InMemoryBackupLock : IBackupLock
         public Task EnsureHeldAsync(CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            ObjectDisposedException.ThrowIf(_disposed, this);
             return _lost.IsCancellationRequested
                 ? Task.FromException(new BackupLeaseLostException("The backup lock was lost."))
                 : Task.CompletedTask;
@@ -77,6 +80,7 @@ public sealed class InMemoryBackupLock : IBackupLock
 
         public ValueTask DisposeAsync()
         {
+            _disposed = true;
             _owner.Release(this);
             _lost.Dispose();
             return ValueTask.CompletedTask;

@@ -45,15 +45,37 @@ public abstract class QueuedBackupRunStoreContract : BackupRunStoreContract
     }
 
     [Test]
+    public async Task TryAddQueued_WhenSomeoneAsked_ShouldKeepWhoUntilItStarts()
+    {
+        if (RequestedBy is null)
+        {
+            Assert.Ignore("RequestedBy is overridden with null, so the store's column for who asked is not checked.");
+        }
+
+        var store = await CreateQueuedAsync();
+        var request = await QueueAsync(store);
+        var waiting = await RowAsync(store, request.Id);
+
+        await store.TryStartQueuedAsync(Started(request), default);
+
+        waiting.RequestedBy.ShouldBe(RequestedBy);
+        (await RowAsync(store, request.Id)).RequestedBy.ShouldBe(RequestedBy);
+    }
+
+    [Test]
     public async Task TryAddQueued_WhenCalledAtOnce_ShouldAddOne()
     {
         var store = await CreateQueuedAsync();
+        for (var round = 1; round <= Rounds; round++)
+        {
+            var added = await AtOnceAsync(store, (other, i) =>
+                ((IQueuedBackupRunStore)other).TryAddQueuedAsync(BackupRuns.Queued(At(i), RequestedBy), default));
 
-        var added = await AtOnceAsync(store, (other, i) =>
-            ((IQueuedBackupRunStore)other).TryAddQueuedAsync(BackupRuns.Queued(At(i), RequestedBy), default));
-
-        added.Count(a => a).ShouldBe(1);
-        (await CountRowsAsync(store)).ShouldBe(1);
+            added.Count(a => a).ShouldBe(1);
+            (await CountRowsAsync(store)).ShouldBe(round);
+            var queued = (await store.NextQueuedAsync(default)).ShouldNotBeNull();
+            await store.FailQueuedAsync(queued.Id, "next round", At(30), default);
+        }
     }
 
     // The schedule may start a run while a request waits for the worker.
@@ -107,11 +129,39 @@ public abstract class QueuedBackupRunStoreContract : BackupRunStoreContract
     public async Task TryStartQueued_WhenCalledAtOnce_ShouldStartOnce()
     {
         var store = await CreateQueuedAsync();
-        var running = Started(await QueueAsync(store));
+        for (var round = 0; round < Rounds; round++)
+        {
+            var running = Started(await QueueAsync(store));
 
-        var started = await AtOnceAsync(store, (other, _) => ((IQueuedBackupRunStore)other).TryStartQueuedAsync(running, default));
+            var started = await AtOnceAsync(store, (other, _) => ((IQueuedBackupRunStore)other).TryStartQueuedAsync(running, default));
 
-        started.Count(s => s).ShouldBe(1);
+            started.Count(s => s).ShouldBe(1);
+            await store.FailAsync(running.Id, "next round", At(30), default);
+        }
+    }
+
+    // One worker starts the request while another gives up on it.
+    [Test]
+    public async Task FailQueued_WhenItRacesAStart_ShouldLetOneWin()
+    {
+        var store = await CreateQueuedAsync();
+        for (var round = 0; round < Rounds; round++)
+        {
+            var request = await QueueAsync(store);
+            var running = Started(request);
+
+            var won = await AtOnceAsync(store, (other, i) => i % 2 == 0
+                ? ((IQueuedBackupRunStore)other).TryStartQueuedAsync(running, default)
+                : ((IQueuedBackupRunStore)other).FailQueuedAsync(request.Id, $"failed by {i}", At(41 + i), default));
+
+            won.Count(w => w).ShouldBe(1);
+            var winner = won.ToList().IndexOf(true);
+            var expected = winner % 2 == 0
+                ? running
+                : request with { State = BackupRunState.Failed, Error = $"failed by {winner}", FinishedAt = At(41 + winner) };
+            ShouldBeRow(await RowAsync(store, request.Id), expected);
+            await store.FailAsync(request.Id, "next round", At(50), default);
+        }
     }
 
     [Test]

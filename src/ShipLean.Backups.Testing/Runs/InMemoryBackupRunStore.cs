@@ -44,8 +44,14 @@ public sealed class InMemoryBackupRunStore : IQueuedBackupRunStore
         Do(nameof(CloseAbandonedAsync), cancellationToken, () =>
             ids.Count(id => Change(id, BackupRunState.Running, r => r with { State = BackupRunState.Failed, Error = error, FinishedAt = now })));
 
-    public Task<BackupRefusal?> TryAddRunningAsync(BackupRun run, CancellationToken cancellationToken) =>
-        Do<BackupRefusal?>(nameof(TryAddRunningAsync), cancellationToken, () =>
+    public Task<BackupRefusal?> TryAddRunningAsync(BackupRun run, CancellationToken cancellationToken)
+    {
+        if (run.State != BackupRunState.Running)
+        {
+            throw new ArgumentException("The row to add must be Running.", nameof(run));
+        }
+
+        return Do<BackupRefusal?>(nameof(TryAddRunningAsync), cancellationToken, () =>
         {
             if (run.Trigger == BackupTriggerKind.Scheduled && HasOccurrence(run.ScheduledFor))
             {
@@ -60,6 +66,7 @@ public sealed class InMemoryBackupRunStore : IQueuedBackupRunStore
             _rows.Add(run.Id, run);
             return null;
         });
+    }
 
     public Task<bool> RecordDatabaseAsync(Guid id, string objectKey, long bytes, CancellationToken cancellationToken) =>
         Do(nameof(RecordDatabaseAsync), cancellationToken, () =>
@@ -76,8 +83,10 @@ public sealed class InMemoryBackupRunStore : IQueuedBackupRunStore
         Do(nameof(FailAsync), cancellationToken, () =>
             Change(id, BackupRunState.Running, r => r with { State = BackupRunState.Failed, Error = error, FinishedAt = now }));
 
-    public Task<IReadOnlyList<BackupRun>> ClaimPruneAsync(string destinationId, int keepCount, DateTimeOffset now, CancellationToken cancellationToken) =>
-        Do<IReadOnlyList<BackupRun>>(nameof(ClaimPruneAsync), cancellationToken, () =>
+    public Task<IReadOnlyList<BackupRun>> ClaimPruneAsync(string destinationId, int keepCount, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(keepCount, 1);
+        return Do<IReadOnlyList<BackupRun>>(nameof(ClaimPruneAsync), cancellationToken, () =>
         {
             var candidates = NewestFirst(_rows.Values.Where(r =>
                 r.DestinationId == destinationId
@@ -93,6 +102,7 @@ public sealed class InMemoryBackupRunStore : IQueuedBackupRunStore
 
             return claimed;
         });
+    }
 
     public Task<IReadOnlyList<BackupRun>> RecentAsync(int count, CancellationToken cancellationToken) =>
         Do<IReadOnlyList<BackupRun>>(nameof(RecentAsync), cancellationToken, () =>

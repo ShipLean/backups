@@ -23,6 +23,33 @@ public class RunDoubleTests
     }
 
     [Test]
+    public async Task Store_WhenKeepCountIsBelowOne_ShouldThrow()
+    {
+        var store = new InMemoryBackupRunStore();
+
+        await Should.ThrowAsync<ArgumentOutOfRangeException>(() => store.ClaimPruneAsync(BackupRuns.DestinationId, 0, Now, default));
+    }
+
+    [Test]
+    public async Task Store_WhenTheRowToAddIsNotRunning_ShouldThrow()
+    {
+        var store = new InMemoryBackupRunStore();
+
+        await Should.ThrowAsync<ArgumentException>(() => store.TryAddRunningAsync(BackupRuns.Queued(Now), default));
+
+        store.Rows.ShouldBeEmpty();
+    }
+
+    [Test]
+    public async Task Lease_WhenUsedAfterItWasGivenBack_ShouldThrow()
+    {
+        var lease = (await new InMemoryBackupLock().TryTakeAsync(default)).ShouldNotBeNull();
+        await lease.DisposeAsync();
+
+        await Should.ThrowAsync<ObjectDisposedException>(() => lease.EnsureHeldAsync(default));
+    }
+
+    [Test]
     public async Task ConfigReader_WhenSet_ShouldReturnTheSettings()
     {
         var reader = new SettableBackupConfigReader();

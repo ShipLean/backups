@@ -6,6 +6,9 @@ public abstract class BackupRunStoreContract
 {
     protected static readonly DateTimeOffset Start = new(2026, 3, 1, 12, 0, 0, TimeSpan.Zero);
 
+    // How often a race is run: one try can miss a store that breaks only when two calls overlap.
+    protected const int Rounds = 5;
+
     private static readonly string Destination = BackupRuns.DestinationId;
     private static readonly string OtherDestination = new('b', 64);
 
@@ -15,7 +18,7 @@ public abstract class BackupRunStoreContract
     // False for a store with no column for FilesMissing: it then reads back as 0.
     protected virtual bool KeepsFilesMissing => true;
 
-    // An empty store.
+    // An empty store. A test may call it more than once, and each call starts empty.
     protected abstract Task<IBackupRunStore> CreateAsync();
 
     // How many rows the store's table holds, Skipped ones included.
@@ -80,15 +83,49 @@ public abstract class BackupRunStoreContract
     }
 
     [Test]
+    public async Task TryAddRunning_WhenTheOccurrenceIsTakenAndARunIsGoing_ShouldRefuseOccurrenceTaken()
+    {
+        var store = await CreateAsync();
+        await store.RecordSkippedAsync(BackupRuns.Skipped(At(-60), At(-59)), default);
+        (await store.TryAddRunningAsync(BackupRuns.Scheduled(At(-30), At(0)), default)).ShouldBeNull();
+
+        var skipped = await store.TryAddRunningAsync(BackupRuns.Scheduled(At(-60), At(1)), default);
+        var running = await store.TryAddRunningAsync(BackupRuns.Scheduled(At(-30), At(1)), default);
+
+        skipped.ShouldBe(BackupRefusal.OccurrenceTaken);
+        running.ShouldBe(BackupRefusal.OccurrenceTaken);
+        (await CountRowsAsync(store)).ShouldBe(2);
+    }
+
+    [Test]
+    public async Task TryAddRunning_WhenSomeoneAsked_ShouldKeepWho()
+    {
+        if (RequestedBy is null)
+        {
+            Assert.Ignore("RequestedBy is overridden with null, so the store's column for who asked is not checked.");
+        }
+
+        var store = await CreateAsync();
+        var run = BackupRuns.Running(Start, RequestedBy);
+
+        await store.TryAddRunningAsync(run, default);
+
+        (await RowAsync(store, run.Id)).RequestedBy.ShouldBe(RequestedBy);
+    }
+
+    [Test]
     public async Task TryAddRunning_WhenCalledAtOnce_ShouldAddOne()
     {
         var store = await CreateAsync();
+        for (var round = 1; round <= Rounds; round++)
+        {
+            var refusals = await AtOnceAsync(store, (other, i) => other.TryAddRunningAsync(BackupRuns.Running(At(i), RequestedBy), default));
 
-        var refusals = await AtOnceAsync(store, (other, i) => other.TryAddRunningAsync(BackupRuns.Running(At(i), RequestedBy), default));
-
-        refusals.Count(r => r is null).ShouldBe(1);
-        refusals.Where(r => r is not null).ShouldAllBe(r => r == BackupRefusal.Busy);
-        (await CountRowsAsync(store)).ShouldBe(1);
+            refusals.Count(r => r is null).ShouldBe(1);
+            refusals.Where(r => r is not null).ShouldAllBe(r => r == BackupRefusal.Busy);
+            (await CountRowsAsync(store)).ShouldBe(round);
+            await store.CloseAbandonedAsync(await store.RunningAsync(default), "next round", At(30), default);
+        }
     }
 
     [Test]
@@ -215,6 +252,37 @@ public abstract class BackupRunStoreContract
         await ShouldIgnoreLateWritesAsync(store, run.Id);
 
         (await store.RunningAsync(default)).ShouldBe([next.Id]);
+    }
+
+    // Whatever a store reads first, only the write that finds the row still Running may change it.
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Succeed_WhenItRacesAnotherClose_ShouldLetOneWin(bool abandoned)
+    {
+        var store = await CreateAsync();
+        for (var round = 0; round < Rounds; round++)
+        {
+            var run = await AddRunningAsync(store, round);
+
+            var won = await AtOnceAsync(store, async (other, i) =>
+            {
+                if (i % 2 == 0)
+                {
+                    return await other.SucceedAsync(run.Id, new BackupOutcome(i, i, 0), At(41 + i), default);
+                }
+
+                return abandoned
+                    ? await other.CloseAbandonedAsync([run.Id], $"closed by {i}", At(41 + i), default) == 1
+                    : await other.FailAsync(run.Id, $"closed by {i}", At(41 + i), default);
+            });
+
+            won.Count(w => w).ShouldBe(1);
+            var winner = won.ToList().IndexOf(true);
+            var expected = winner % 2 == 0
+                ? run with { State = BackupRunState.Succeeded, FilesCopied = winner, FilesBytes = winner, FilesMissing = 0 }
+                : run with { State = BackupRunState.Failed, Error = $"closed by {winner}" };
+            ShouldBeRow(await RowAsync(store, run.Id), expected with { FinishedAt = At(41 + winner) });
+        }
     }
 
     [Test]
@@ -420,16 +488,39 @@ public abstract class BackupRunStoreContract
     [Test]
     public async Task ClaimPrune_WhenCalledAtOnce_ShouldHandEachRowToOneCaller()
     {
-        var store = await CreateAsync();
-        var old = new List<Guid>();
-        for (var i = 0; i < 10; i++)
+        for (var round = 0; round < Rounds; round++)
         {
-            old.Add(await AddFinishedAsync(store, i, BackupRunState.Succeeded));
+            var store = await CreateAsync();
+            var old = new List<Guid>();
+            for (var i = 0; i < 10; i++)
+            {
+                old.Add(await AddFinishedAsync(store, i, BackupRunState.Succeeded));
+            }
+
+            var claims = await AtOnceAsync(store, (other, _) => other.ClaimPruneAsync(Destination, 1, At(50), default));
+
+            claims.SelectMany(c => c).Select(r => r.Id).ShouldBe(old.Take(9), ignoreOrder: true);
+        }
+    }
+
+    // A pruned row has no object any more, so it takes no place among the newest, also when keepCount is raised later.
+    [Test]
+    public async Task ClaimPrune_WhenKeepCountGrowsAfterAPrune_ShouldNotCountPrunedRows()
+    {
+        var store = await CreateAsync();
+        var complete = await AddFinishedAsync(store, 0, BackupRunState.Succeeded);
+        for (var i = 1; i < 4; i++)
+        {
+            await AddFinishedAsync(store, i, BackupRunState.Failed);
         }
 
-        var claims = await AtOnceAsync(store, (other, _) => other.ClaimPruneAsync(Destination, 1, At(50), default));
+        (await store.ClaimPruneAsync(Destination, 1, At(50), default)).Count.ShouldBe(2);
+        await AddFinishedAsync(store, 4, BackupRunState.Succeeded);
 
-        claims.SelectMany(c => c).Select(r => r.Id).ShouldBe(old.Take(9), ignoreOrder: true);
+        var claimed = await store.ClaimPruneAsync(Destination, 3, At(51), default);
+
+        claimed.ShouldBeEmpty();
+        (await RowAsync(store, complete)).PrunedAt.ShouldBeNull();
     }
 
     [Test]
@@ -448,6 +539,28 @@ public abstract class BackupRunStoreContract
 
         all.Select(r => r.Id).ShouldBe([newest, running.Id, middle, oldest]);
         two.Select(r => r.Id).ShouldBe([newest, running.Id]);
+    }
+
+    // The ids differ only in their last byte, so every way of storing a Guid orders them alike.
+    [Test]
+    public async Task Recent_WhenStartedAtIsTheSame_ShouldOrderById()
+    {
+        var store = await CreateAsync();
+        var low = new Guid("0195477d-0000-7000-8000-000000000001");
+        var middle = new Guid("0195477d-0000-7000-8000-000000000002");
+        var high = new Guid("0195477d-0000-7000-8000-000000000003");
+        foreach (var id in new[] { middle, high, low })
+        {
+            await AddFinishedAsync(store, 0, BackupRunState.Succeeded, id: id);
+        }
+
+        var recent = await store.RecentAsync(10, default);
+        var newest = await store.RecentAsync(1, default);
+        var last = await store.LastSuccessAsync(default);
+
+        recent.Select(r => r.Id).ShouldBe([high, middle, low]);
+        newest.Select(r => r.Id).ShouldBe([high]);
+        last.ShouldNotBeNull().Id.ShouldBe(high);
     }
 
     [Test]
@@ -517,24 +630,55 @@ public abstract class BackupRunStoreContract
         (await CountRowsAsync(store)).ShouldBe(2);
     }
 
+    // Several instances can find the same occurrence too old to run, and record it together.
+    [Test]
+    public async Task RecordSkipped_WhenCalledAtOnce_ShouldAddOneRow()
+    {
+        var store = await CreateAsync();
+        for (var round = 1; round <= Rounds; round++)
+        {
+            var occurrence = At(round);
+
+            await AtOnceAsync(store, async (other, i) =>
+            {
+                await other.RecordSkippedAsync(BackupRuns.Skipped(occurrence, At(30 + i)), default);
+                return i;
+            });
+
+            (await CountRowsAsync(store)).ShouldBe(round);
+        }
+    }
+
     protected static DateTimeOffset At(int minutes) => Start.AddMinutes(minutes);
 
-    // Runs the call on eight threads that start together.
+    // Makes the call from eight callers at the same moment. Each first reads a few times, so that none is still opening
+    // its connection while another has finished.
     protected async Task<IReadOnlyList<T>> AtOnceAsync<T>(IBackupRunStore store, Func<IBackupRunStore, int, Task<T>> call)
     {
-        var go = new TaskCompletionSource();
+        var go = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ready = new List<Task>();
         var calls = new List<Task<T>>();
         for (var i = 0; i < 8; i++)
         {
             var other = await OpenAnotherAsync(store);
             var number = i;
+            var warm = new TaskCompletionSource();
+            ready.Add(warm.Task);
             calls.Add(Task.Run(async () =>
             {
+                for (var read = 0; read < 3; read++)
+                {
+                    await other.RunningAsync(default);
+                }
+
+                warm.SetResult();
                 await go.Task;
                 return await call(other, number);
             }));
         }
 
+        // A caller that fails while warming up ends the wait, and its exception comes out below.
+        await Task.WhenAny(Task.WhenAll(ready), Task.WhenAny(calls));
         go.SetResult();
         return await Task.WhenAll(calls);
     }
