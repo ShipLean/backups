@@ -8,6 +8,6 @@ internal static class RulesRegistration
     public static void Add(BackupsBuilder builder)
     {
         builder.Services.AddSingleton<IBackupCron, BackupCron>();
-        // TODO: register the health and settings rules.
+        builder.Services.AddSingleton<BackupSettingsRules>();
     }
 }
