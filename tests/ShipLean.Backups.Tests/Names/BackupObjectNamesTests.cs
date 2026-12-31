@@ -49,6 +49,10 @@ public class BackupObjectNamesTests
     [TestCase("p/database/shiplean-20261024T140005Z-89abcdef-g.dump.slbk")]
     [TestCase("p/database/shiplean-20261024T140005Z-89abcdef-g99999999999.dump.slbk")]
     [TestCase("p/database/shiplean-20261024-89abcdef-g3.dump.slbk")]
+    [TestCase("p/database/shiplean-20261024T140005Z-89abcdef-g03.dump.slbk")]
+    [TestCase("p/database/shiplean-20261024T140005Z-89abcdef-g3\0.dump.slbk")]
+    [TestCase("p/database/shiplean-99999999T999999Z-89abcdef-g3.dump.slbk")]
+    [TestCase("p/database/shiplean-20260230T140005Z-89abcdef-g3.dump.slbk")]
     public void ParseRun_WhenNameIsForeign_ShouldRefuse(string key)
     {
         var parsed = Names.TryParseRun("p/", key, out var generation);
@@ -109,6 +113,9 @@ public class BackupObjectNamesTests
     [TestCase("p/attachments/gx/a.slbk")]
     [TestCase("p/attachments/g1/.slbk")]
     [TestCase("p/attachments/g1/../a.slbk")]
+    [TestCase("p/attachments/g007/a.slbk")]
+    [TestCase("p/attachments/g1\0/a.slbk")]
+    [TestCase("p/versioned/g01/007/a.slbk")]
     [TestCase("p/versioned/g1/a.slbk")]
     [TestCase("p/versioned/g1/0-7/a.slbk")]
     public void ParseFile_WhenNameIsForeign_ShouldRefuse(string objectKey)

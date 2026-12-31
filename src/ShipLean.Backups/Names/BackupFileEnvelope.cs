@@ -4,10 +4,10 @@ using System.Text.Json.Serialization;
 namespace ShipLean.Backups;
 
 // One file with its key and content type, as the whole plaintext of one backup object: "SLBLOB1\n", one line of JSON
-// {"key","contentType"}, plus "version" for a versioned file, ending in "\n" (at most MaxMetadataBytes), then the content up to the end of the stream. There is
-// no length field (the source gives no length): the end of the object ends the content, and the cipher's final record proves
-// nothing was cut off. A damaged envelope throws InvalidDataException; an invalid key or version, or oversized metadata given to
-// WriteAsync throws ArgumentException.
+// {"key","contentType"}, plus "version" for a versioned file, ending in "\n" (at most MaxMetadataBytes), then the
+// content up to the end of the stream. There is no length field (the source gives no length): the end of the object
+// ends the content, and the cipher's final record proves nothing was cut off. A damaged envelope throws
+// InvalidDataException; an invalid key or version, or oversized metadata given to WriteAsync throws ArgumentException.
 public static class BackupFileEnvelope
 {
     public const int MaxMetadataBytes = 4096;

@@ -1,10 +1,14 @@
+using System.Buffers;
 using System.Formats.Tar;
+using System.Text;
 
 namespace ShipLean.Backups;
 
 // The tar archive (PAX) of one run: database.<extension>, then folders/<name>/<relative path>, then files/<key> with the
-// content type in a PAX attribute. Output needn't seek, but every content stream must: a tar header holds the size. A
-// name the reader would refuse is refused here, with ArgumentException. Disposing writes the end and leaves output open.
+// content type in a PAX attribute. Output needn't seek, but every content stream must: a tar header holds the size. That
+// size is taken when an entry starts: what a file gains while it is copied is left out, and one that ends early throws
+// IOException, after which the archive is unusable. What the reader would refuse or couldn't read back is refused here,
+// with ArgumentException. Disposing writes the end and leaves output open.
 public sealed class BackupArchiveWriter(Stream output) : IAsyncDisposable
 {
     public const string DatabaseName = "database.";
@@ -12,12 +16,24 @@ public sealed class BackupArchiveWriter(Stream output) : IAsyncDisposable
     public const string FilesPrefix = "files/";
     public const string ContentTypeAttribute = "BACKUP.contentType";
 
+    // A name and its content type together, in UTF-8. Far below what the reader accepts.
+    public const int MaxEntryTextBytes = 64 * 1024;
+
     private readonly TarWriter _tar = new(output, TarEntryFormat.Pax, leaveOpen: true);
+    private readonly HashSet<string> _names = new(StringComparer.Ordinal);
+    private bool _hasDatabase;
 
     public Task AddDatabaseAsync(string extension, Stream content, CancellationToken cancellationToken = default)
     {
         CheckSegment(extension, nameof(extension));
-        return AddAsync(DatabaseName + extension, content, null, cancellationToken);
+        if (_hasDatabase)
+        {
+            throw new ArgumentException("An archive holds one database.", nameof(extension));
+        }
+
+        var added = AddAsync(DatabaseName + extension, content, null, cancellationToken);
+        _hasDatabase = true;
+        return added;
     }
 
     // relativePath uses "/", whatever the system.
@@ -49,11 +65,49 @@ public sealed class BackupArchiveWriter(Stream output) : IAsyncDisposable
         }
     }
 
+    // TarReader can't read back a line feed in an extended attribute, and half a surrogate pair comes back as another
+    // character. Every other character round-trips.
+    private static bool CanBeStored(string text)
+    {
+        for (var rest = text.AsSpan(); !rest.IsEmpty;)
+        {
+            if (Rune.DecodeFromUtf16(rest, out var rune, out var used) != OperationStatus.Done || rune.Value == '\n')
+            {
+                return false;
+            }
+
+            rest = rest[used..];
+        }
+
+        return true;
+    }
+
     private Task AddAsync(string name, Stream content, string? contentType, CancellationToken cancellationToken)
     {
         if (!content.CanSeek)
         {
             throw new ArgumentException("The content must be seekable, since a tar header holds its size.", nameof(content));
+        }
+
+        if (!CanBeStored(name))
+        {
+            throw new ArgumentException($"'{name}' holds a line feed or a broken character, which an archive can't store.", nameof(name));
+        }
+
+        if (contentType is not null && !CanBeStored(contentType))
+        {
+            throw new ArgumentException(
+                $"The content type of '{name}' holds a line feed or a broken character, which an archive can't store.", nameof(contentType));
+        }
+
+        if (Encoding.UTF8.GetByteCount(name) + Encoding.UTF8.GetByteCount(contentType ?? "") > MaxEntryTextBytes)
+        {
+            throw new ArgumentException($"The name and content type of '{name}' are over {MaxEntryTextBytes} bytes.", nameof(name));
+        }
+
+        if (!_names.Add(name))
+        {
+            throw new ArgumentException($"'{name}' is already in the archive.", nameof(name));
         }
 
         var attributes = new Dictionary<string, string>();
@@ -62,9 +116,11 @@ public sealed class BackupArchiveWriter(Stream output) : IAsyncDisposable
             attributes[ContentTypeAttribute] = contentType;
         }
 
+        var length = Math.Max(0, content.Length - content.Position);
         var entry = new PaxTarEntry(TarEntryType.RegularFile, name, attributes)
         {
-            DataStream = content,
+            DataStream = new ExactLengthStream(
+                content, length, () => new IOException($"'{name}' ended before its {length} bytes: it changed while it was copied.")),
             // What someone unpacks by hand holds a plain database and keys.
             Mode = UnixFileMode.UserRead | UnixFileMode.UserWrite,
         };

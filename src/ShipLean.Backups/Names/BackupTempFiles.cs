@@ -25,7 +25,13 @@ public sealed class BackupTempFiles(BackupsOptions options, IConfiguration confi
     {
         var own = new Regex($@"^{options.Product}-backup-[0-9a-f]{{32}}\.tmp\z", RegexOptions.None, TimeSpan.FromSeconds(1));
         var before = clock.GetUtcNow().UtcDateTime - OldAfter;
-        var old = Directory.EnumerateFiles(Folder(), $"{options.Product}-backup-*.tmp")
+        var folder = Folder();
+        if (!Directory.Exists(folder))
+        {
+            return;
+        }
+
+        var old = Directory.EnumerateFiles(folder, $"{options.Product}-backup-*.tmp")
             .Where(path => own.IsMatch(Path.GetFileName(path)) && File.GetLastWriteTimeUtc(path) < before)
             .ToList();
         foreach (var path in old)

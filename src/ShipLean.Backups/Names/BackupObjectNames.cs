@@ -9,6 +9,7 @@ namespace ShipLean.Backups;
 public sealed partial class BackupObjectNames(BackupsOptions options)
 {
     private const string Suffix = ".slbk";
+    private const string TimeFormat = "yyyyMMdd'T'HHmmss'Z'";
 
     // <prefix>database/<product>-<yyyyMMddTHHmmssZ>-<last 8 hex of the run id>-g<generation>.<extension>.slbk, startedAt
     // in UTC. Run ids are version 7 GUIDs, whose first 8 hex are the clock and repeat for about a minute; the last 8 are
@@ -22,7 +23,7 @@ public sealed partial class BackupObjectNames(BackupsOptions options)
 
         return string.Create(
             CultureInfo.InvariantCulture,
-            $"{RunPrefix(prefix)}{options.Product}-{startedAt.UtcDateTime:yyyyMMdd'T'HHmmss'Z'}-{runId.ToString("N")[^8..]}-g{generation}.{extension}{Suffix}");
+            $"{RunPrefix(prefix)}{options.Product}-{startedAt.UtcDateTime.ToString(TimeFormat, CultureInfo.InvariantCulture)}-{runId.ToString("N")[^8..]}-g{generation}.{extension}{Suffix}");
     }
 
     // <prefix>database/, the folder every run object lives in.
@@ -39,7 +40,10 @@ public sealed partial class BackupObjectNames(BackupsOptions options)
         }
 
         var match = RunRest().Match(objectKey[start.Length..]);
-        return match.Success && TryParseGeneration(match.Groups["generation"].Value, out generation);
+        return match.Success
+            && DateTime.TryParseExact(
+                match.Groups["time"].Value, TimeFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out _)
+            && TryParseGeneration(match.Groups["generation"].Value, out generation);
     }
 
     // <prefix>attachments/ or, for a versioned source, <prefix>versioned/: a folder of its own, so that no key can look
@@ -86,12 +90,22 @@ public sealed partial class BackupObjectNames(BackupsOptions options)
         return true;
     }
 
-    private static bool TryParseGeneration(string text, out int generation) =>
-        int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out generation);
+    // Only as written: int.TryParse alone also takes "007", and NULs after the digits.
+    private static bool TryParseGeneration(string text, out int generation)
+    {
+        if (int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out generation)
+            && text == generation.ToString(CultureInfo.InvariantCulture))
+        {
+            return true;
+        }
+
+        generation = 0;
+        return false;
+    }
 
     [GeneratedRegex(@"^[a-z0-9]+\z", RegexOptions.None, 1000)]
     private static partial Regex ExtensionName();
 
-    [GeneratedRegex(@"^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}-g(?<generation>[0-9]+)\.[a-z0-9]+\.slbk\z", RegexOptions.ExplicitCapture, 1000)]
+    [GeneratedRegex(@"^(?<time>[0-9]{8}T[0-9]{6}Z)-[0-9a-f]{8}-g(?<generation>[0-9]+)\.[a-z0-9]+\.slbk\z", RegexOptions.ExplicitCapture, 1000)]
     private static partial Regex RunRest();
 }

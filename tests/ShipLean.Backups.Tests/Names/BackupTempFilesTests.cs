@@ -111,6 +111,17 @@ public class BackupTempFilesTests
         Directory.EnumerateFiles(_folder).Select(Path.GetFileName).ShouldBe([stuck]);
     }
 
+    [Test]
+    public void SweepOld_WhenTheFolderIsMissing_ShouldDoNothing()
+    {
+        Directory.Delete(_folder);
+
+        Should.NotThrow(_files.SweepOld);
+
+        Directory.Exists(_folder).ShouldBeFalse();
+        Directory.CreateDirectory(_folder);
+    }
+
     private async Task WriteAsync(string name, DateTimeOffset lastWrite)
     {
         var path = Path.Combine(_folder, name);
