@@ -52,6 +52,8 @@ internal sealed partial class BackupJob(
             destination = destinations.Create(snapshot.Destination);
             var prefix = snapshot.Destination.Prefix;
             await CheckFolderStillThereAsync(run, snapshot, destination, token);
+            // The lock may have gone between being taken and now.
+            await lease.HoldAsync(token);
             var key = names.Run(prefix, run.StartedAt, run.Id, snapshot.PassphraseGeneration, writer.Extension);
 
             BackupOutcome files;
@@ -62,7 +64,7 @@ internal sealed partial class BackupJob(
                 files = await writer.WriteAsync(temp, snapshot, name => step = name, token);
                 step = UploadStep;
                 token.ThrowIfCancellationRequested();
-                await lease.EnsureHeldAsync(token);
+                await lease.HoldAsync(token);
                 bytes = temp.Length;
                 temp.Position = 0;
                 await destination.PutAsync(key, temp, token);
@@ -79,13 +81,14 @@ internal sealed partial class BackupJob(
             if (snapshot.IncludeFiles && source?.Rules.Mode != FileCopyMode.InRunArchive)
             {
                 step = $"Copying the {options.FilesName} failed";
-                token.ThrowIfCancellationRequested();
+                await lease.HoldAsync(token);
                 var copies = await copier.CopyAsync(destination, prefix, snapshot.PassphraseGeneration, snapshot.Passphrase, token);
                 files = new BackupOutcome(copies.Copied, copies.Bytes, copies.Missing);
             }
 
             step = RecordStep;
             token.ThrowIfCancellationRequested();
+            await lease.HoldAsync(token);
             // The new backup counts before anything old is removed.
             succeeded = await store.SucceedAsync(run.Id, files, time.GetUtcNow(), token);
             if (!succeeded)
@@ -171,7 +174,8 @@ internal sealed partial class BackupJob(
         }
     }
 
-    // Under a token of its own: the object is up, and losing the lock or a shutdown must not stop its row from naming it.
+    // Without asking for the lock, as is deleting an object no run names and recording a failure: each is safe when it
+    // comes late. Under a token of its own: the object is up, and losing the lock or a shutdown must not stop its row from naming it.
     // False when another instance has closed the run. When it throws the row may or may not have been written, so the
     // object stays: a leftover file costs space, a row without its file costs a backup.
     private async Task<bool> RecordDatabaseAsync(Guid runId, string key, long bytes)

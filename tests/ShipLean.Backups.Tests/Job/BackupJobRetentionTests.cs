@@ -239,6 +239,33 @@ public class BackupJobRetentionTests
         job.Destination.Puts.ShouldBeEmpty();
     }
 
+    // The check is asked before: anything, the upload, the file copy, recording the success, the claim, each delete and
+    // the removal of old generations. A database that fails there throws its own exception.
+    [TestCase(1, 0, false, false, 0)]
+    [TestCase(2, 0, false, false, 0)]
+    [TestCase(3, 1, false, false, 0)]
+    [TestCase(4, 2, false, false, 0)]
+    [TestCase(5, 2, true, false, 0)]
+    [TestCase(6, 2, true, true, 0)]
+    [TestCase(7, 2, true, true, 1)]
+    public async Task Run_WhenTheLockCannotBeConfirmed_ShouldDoNothingMore(int from, int puts, bool succeeded, bool claimed, int deletes)
+    {
+        using var job = new JobHarness { Files = await FilesAsync(Removing, "a") };
+        var first = await job.RunAsync(JobHarness.Config(keep: 1, files: true));
+        var before = job.Destination.Puts.Count;
+        job.Leasing = lease => new SilentlyLostLease(lease) { GoneFrom = from, Error = new IOException("Password=hunter2") };
+
+        var second = await job.RunAsync(JobHarness.Config(keep: 1, files: true, generation: 2));
+
+        (job.Destination.Puts.Count - before).ShouldBe(puts);
+        second.State.ShouldBe(succeeded ? BackupRunState.Succeeded : BackupRunState.Failed);
+        second.Error.ShouldBe(succeeded ? null : "Stopped: the backup lease was lost, so another instance may be running a backup.");
+        (job.Row(first.Id).PrunedAt is not null).ShouldBe(claimed);
+        job.Destination.Deletes.Count.ShouldBe(deletes);
+        (await job.KeysAsync("p/attachments/g1/")).Count.ShouldBe(1);
+        job.Logs.All.ShouldNotContain("hunter2");
+    }
+
     [Test]
     public async Task Run_WhenOtherDestinationHasRuns_ShouldNotTouchThem()
     {

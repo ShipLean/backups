@@ -38,7 +38,7 @@ internal sealed partial class BackupRetention(
         IReadOnlyList<BackupRun> claimed;
         try
         {
-            await lease.EnsureHeldAsync(cancellationToken);
+            await lease.HoldAsync(cancellationToken);
             claimed = await store.ClaimPruneAsync(destinationId, snapshot.KeepCount, time.GetUtcNow(), cancellationToken);
         }
         catch (Exception exception)
@@ -47,9 +47,20 @@ internal sealed partial class BackupRetention(
             return;
         }
 
-        foreach (var old in claimed)
+        for (var index = 0; index < claimed.Count; index++)
         {
-            await DeleteAsync(destination, snapshot.Destination.Prefix, old, key, cancellationToken);
+            try
+            {
+                await lease.HoldAsync(cancellationToken);
+            }
+            catch (Exception exception)
+            {
+                LogDeletesStopped(
+                    WithheldException.Loggable(exception), run.Id, string.Join(", ", claimed.Skip(index).Select(r => r.DatabaseObjectKey)));
+                return;
+            }
+
+            await DeleteAsync(destination, snapshot.Destination.Prefix, claimed[index], key, cancellationToken);
         }
     }
 
@@ -94,7 +105,7 @@ internal sealed partial class BackupRetention(
 
         try
         {
-            await lease.EnsureHeldAsync(cancellationToken);
+            await lease.HoldAsync(cancellationToken);
             var removed = await copier.RemoveUnusedGenerationsAsync(destination, prefix, snapshot.PassphraseGeneration, kept, cancellationToken);
             logger.LogInformation("Backup run {RunId} removed {Removed} file copies that no backup needs", run.Id, removed);
         }
@@ -174,4 +185,9 @@ internal sealed partial class BackupRetention(
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Could not delete old backup {Key} of run {RunId}; its run is marked pruned, so delete it by hand")]
     private partial void LogPruneDeleteFailed(Exception exception, string key, Guid runId);
+
+    [LoggerMessage(
+        Level = LogLevel.Warning,
+        Message = "Backup run {RunId} stopped deleting old backups without the lock; their runs are marked pruned, so delete these by hand: {Keys}")]
+    private partial void LogDeletesStopped(Exception exception, Guid runId, string keys);
 }
