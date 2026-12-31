@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Text;
 using Microsoft.Extensions.Configuration;
 using Npgsql;
 
@@ -38,17 +39,19 @@ public sealed class PostgresBackupDatabase(
             }
 
             // Only used to leave rows out. It stays open while pg_dump runs, which reads through its snapshot.
-            await using var holder = _excluded.Count == 0
-                ? null
-                : new NpgsqlConnection(new NpgsqlConnectionStringBuilder(connection) { Pooling = false }.ConnectionString);
+            await using var holder = _excluded.Count == 0 ? null : Unpooled(connection);
             if (holder is not null)
             {
                 var snapshot = await ExcludedRowsCheck.RunAsync(holder, _excluded, cancellationToken);
                 startInfo.ArgumentList.Add($"--snapshot={snapshot}");
 
                 // pg_dump reads its arguments in the database's encoding unless told: a name outside ASCII would not
-                // match, and its rows would be copied.
-                startInfo.Environment["PGCLIENTENCODING"] = "UTF8";
+                // match, and its rows would be copied. Only then, since the dump is written in that encoding too, which
+                // fails for a SQL_ASCII database that holds other bytes.
+                if (!_excluded.All(table => Ascii.IsValid(table.Pattern)))
+                {
+                    startInfo.Environment["PGCLIENTENCODING"] = "UTF8";
+                }
             }
 
             var stderr = new PgDumpStderr(new NpgsqlConnectionStringBuilder(connection).Password, connection);
@@ -57,6 +60,19 @@ public sealed class PostgresBackupDatabase(
         finally
         {
             home.Delete(recursive: true);
+        }
+    }
+
+    private static NpgsqlConnection Unpooled(string connection)
+    {
+        try
+        {
+            return new NpgsqlConnection(new NpgsqlConnectionStringBuilder(connection) { Pooling = false }.ConnectionString);
+        }
+        catch (ArgumentException)
+        {
+            // pg_dump falls back to its own default host; the check before it can't.
+            throw new DatabaseCopyException("The database connection string has to name a host when rows of tables are left out.");
         }
     }
 

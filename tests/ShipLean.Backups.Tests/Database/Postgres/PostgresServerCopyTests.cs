@@ -196,6 +196,30 @@ public class PostgresServerCopyTests
         (await CountAsync(restored, "SELECT count(*) FROM kept WHERE name = 'café'")).ShouldBe(1);
     }
 
+    [Test]
+    public async Task Copy_WhenRowsAreLeftOutOfASqlAsciiDatabase_ShouldNotFailOnItsBytes()
+    {
+        var server = await TestServers.NewDatabaseAsync();
+        var name = $"backups_test_ascii_{Guid.NewGuid():N}";
+        await RunSqlAsync(server, $"CREATE DATABASE {name} ENCODING 'SQL_ASCII' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0");
+        var source = new NpgsqlConnectionStringBuilder(server) { Database = name }.ConnectionString;
+        await RunSqlAsync(source, "CREATE TABLE session (id int); INSERT INTO session VALUES (1), (2)");
+        await RunSqlAsync(source, "CREATE TABLE kept (name text); INSERT INTO kept VALUES (E'caf\\351')");
+        using var output = new MemoryStream();
+
+        await PostgresCopies.WithinAsync(PostgresCopies.Database(source, excluded: "public.session").CopyAsync(output, CancellationToken.None));
+
+        output.Length.ShouldBeGreaterThan(0);
+    }
+
+    [Test]
+    public async Task Copy_WhenRowsAreLeftOutAndNoHostIsNamed_ShouldSaySo()
+    {
+        var message = await RefusalAsync("Database=app;Password=s3cret", "public.session");
+
+        message.ShouldBe("The database connection string has to name a host when rows of tables are left out.");
+    }
+
     // The stand-in holds pg_dump back until the table has another name. pg_dump still sees the name that was checked,
     // and can't lock a table of that name any more.
     [Test]
@@ -230,11 +254,11 @@ public class PostgresServerCopyTests
         }
     }
 
-    // ShipLean leaves nothing out: its call gets neither the snapshot nor the encoding.
+    // ShipLean leaves nothing out: its call gets no snapshot. The encoding is set only for a name outside ASCII.
     [TestCase(false, "--format=custom --no-owner --no-privileges --no-password|unset")]
-    [TestCase(true, "--format=custom --no-owner --no-privileges --no-password --exclude-table-data=\"public\".\"item\" --snapshot=*|UTF8")]
+    [TestCase(true, "--format=custom --no-owner --no-privileges --no-password --exclude-table-data=\"public\".\"item\" --snapshot=*|unset")]
     [SupportedOSPlatform("linux")]
-    public async Task Copy_WhenRun_ShouldAddTheSnapshotAndEncodingOnlyToLeaveRowsOut(bool leaveOut, string expected)
+    public async Task Copy_WhenRun_ShouldAddTheSnapshotOnlyToLeaveRowsOut(bool leaveOut, string expected)
     {
         var source = await TestServers.NewDatabaseAsync();
         await RunSqlAsync(source, "CREATE TABLE item (id int)");
