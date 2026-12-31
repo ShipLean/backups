@@ -25,9 +25,9 @@ public sealed record S3ClientSettings(AmazonS3Config Config, AWSCredentials? Cre
         return new S3ClientSettings(config, credentials);
     }
 
-    // Leaves out the credentials, so the settings are safe to log.
+    // Leaves out the credentials and whatever of the URL can hold one, so the settings are safe to log.
     public override string ToString()
-        => $"S3ClientSettings {{ ServiceURL = {Config.ServiceURL}, Region = {Config.RegionEndpoint?.SystemName ?? Config.AuthenticationRegion}, ForcePathStyle = {Config.ForcePathStyle}, Credentials = {(Credentials is null ? "default chain" : "***")} }}";
+        => $"S3ClientSettings {{ ServiceURL = {EndpointUrlText.Printable(Config.ServiceURL)}, Region = {Config.RegionEndpoint?.SystemName ?? Config.AuthenticationRegion}, ForcePathStyle = {Config.ForcePathStyle}, Credentials = {(Credentials is null ? "default chain" : "***")} }}";
 
     public AmazonS3Client CreateClient() => Checked(() => Credentials is null ? new AmazonS3Client(Config) : new AmazonS3Client(Credentials, Config));
 
@@ -42,6 +42,12 @@ public sealed record S3ClientSettings(AmazonS3Config Config, AWSCredentials? Cre
         if (!string.IsNullOrWhiteSpace(destination.EndpointUrl))
         {
             config.ServiceURL = destination.EndpointUrl;
+            // The SDK takes "host:9000" or an ftp URL here and only fails at the first call, with no word of the endpoint.
+            if (!Uri.TryCreate(config.ServiceURL, UriKind.Absolute, out var endpoint) || !EndpointUrlText.IsHttp(endpoint))
+            {
+                throw Invalid();
+            }
+
             config.AuthenticationRegion = destination.Region;
         }
         else
@@ -61,7 +67,9 @@ public sealed record S3ClientSettings(AmazonS3Config Config, AWSCredentials? Cre
         }
         catch (AmazonClientException)
         {
-            throw new BackupDestinationException("The s3 backup destination's endpoint URL or region is not valid.");
+            throw Invalid();
         }
     }
+
+    private static BackupDestinationException Invalid() => new("The s3 backup destination's endpoint URL or region is not valid.");
 }

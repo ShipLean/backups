@@ -1,11 +1,12 @@
 using System.Net;
+using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using Amazon.Runtime;
 using Amazon.S3;
 using Amazon.S3.Model;
-using Amazon.S3.Util;
+
 namespace ShipLean.Backups.Destinations.S3;
 
 // A backup destination in an S3 bucket (AWS or S3-compatible), under keys the caller builds; the config's Prefix is
@@ -14,11 +15,15 @@ namespace ShipLean.Backups.Destinations.S3;
 // (S3 wants at least 5 MiB per part), aborted when a part fails. Every failure is a BackupDestinationException naming
 // the bucket and the step, with the S3 error code and status but never the response body or a secret. The SDK's exception
 // is not kept as the inner one: it carries the server's own error text, which can hold a key or a signed URL, and whoever
-// logs ours would log that too.
+// logs ours would log that too. A connection failure is named by the runtime's error codes. Content to put must be
+// seekable: its length says whether it goes in parts.
 public sealed partial class S3BackupDestination : IBackupDestination
 {
     public const long MinimumMultipartThreshold = 5 * 1024 * 1024;
     public const long DefaultMultipartThreshold = 64 * 1024 * 1024;
+
+    // For the deletes that tidy up after a failure or a cancellation, which the caller's token no longer covers.
+    private static readonly TimeSpan CleanupTimeLimit = TimeSpan.FromSeconds(5);
 
     private readonly S3DestinationConfig _config;
     private readonly BackupsOptions _options;
@@ -54,11 +59,7 @@ public sealed partial class S3BackupDestination : IBackupDestination
             catch (AmazonS3Exception e) when (e.StatusCode == HttpStatusCode.NotFound)
             {
                 // A HEAD answer has no body, so a missing key and a missing bucket look the same: ask about the bucket.
-                if (!await AmazonS3Util.DoesS3BucketExistV2Async(_client, _config.Bucket))
-                {
-                    throw new BackupDestinationException($"S3 read failed: the bucket '{_config.Bucket}' does not exist.");
-                }
-
+                await EnsureBucketExistsAsync(cancellationToken);
                 return false;
             }
         }, cancellationToken);
@@ -80,6 +81,12 @@ public sealed partial class S3BackupDestination : IBackupDestination
             }
 
             token = page.IsTruncated == true ? page.NextContinuationToken : null;
+            if (page.IsTruncated == true && string.IsNullOrEmpty(token))
+            {
+                // Ending here would pass part of the list off as all of it.
+                throw new BackupDestinationException(
+                    $"S3 list on bucket '{_config.Bucket}' failed (a truncated page had no continuation token).");
+            }
         }
         while (token is not null);
     }
@@ -89,7 +96,9 @@ public sealed partial class S3BackupDestination : IBackupDestination
         var key = $"{_config.Prefix}.{_options.Product}-probe-{Guid.NewGuid():N}";
         var payload = Encoding.UTF8.GetBytes(key);
 
+        cancellationToken.ThrowIfCancellationRequested();
         var step = BackupProbeResult.WriteStep;
+        var removed = false;
         try
         {
             await _client.PutObjectAsync(
@@ -102,23 +111,26 @@ public sealed partial class S3BackupDestination : IBackupDestination
                 await response.ResponseStream.CopyToAsync(read, cancellationToken);
                 if (!read.ToArray().AsSpan().SequenceEqual(payload))
                 {
-                    await DeleteQuietlyAsync(key);
                     return new BackupProbeResult(false, step, $"S3 read on bucket '{_config.Bucket}' returned different bytes than were written.");
                 }
             }
 
             step = BackupProbeResult.DeleteStep;
             await _client.DeleteObjectAsync(_config.Bucket, key, cancellationToken);
+            removed = true;
             return new BackupProbeResult(true, null, $"Wrote, read and deleted a test object in bucket '{_config.Bucket}'.");
         }
         catch (Exception e) when (IsDestinationFailure(e, cancellationToken))
         {
-            if (step == BackupProbeResult.ReadStep)
+            return new BackupProbeResult(false, step, Describe(step, e));
+        }
+        finally
+        {
+            // A write that was sent may have stored the object, whether or not its answer arrived.
+            if (!removed)
             {
                 await DeleteQuietlyAsync(key);
             }
-
-            return new BackupProbeResult(false, step, Describe(step, e));
         }
     }
 
@@ -174,31 +186,49 @@ public sealed partial class S3BackupDestination : IBackupDestination
         }
     }
 
-    // Best effort, for the probe object after a failed read: the failure being reported is the read's.
-    private async Task DeleteQuietlyAsync(string key)
+    private async Task EnsureBucketExistsAsync(CancellationToken cancellationToken)
     {
         try
         {
-            await _client.DeleteObjectAsync(_config.Bucket, key);
+            await _client.HeadBucketAsync(new HeadBucketRequest { BucketName = _config.Bucket }, cancellationToken);
         }
-        catch (Exception e) when (e is AmazonServiceException or AmazonClientException or HttpRequestException or IOException or TimeoutException or OperationCanceledException)
+        catch (AmazonS3Exception e) when (e.StatusCode == HttpStatusCode.NotFound)
         {
-            // The probe object is left for the bucket's owner; the read failure is reported.
+            throw new BackupDestinationException($"S3 read failed: the bucket '{_config.Bucket}' does not exist.");
         }
     }
 
-    // What the SDK throws for a failed call. A timeout surfaces as a TimeoutException or as a cancellation the caller did not ask for.
-    private static bool IsDestinationFailure(Exception e, CancellationToken cancellationToken)
+    // Best effort, for the probe object: what is being reported is the probe's own failure or cancellation.
+    private async Task DeleteQuietlyAsync(string key)
+    {
+        using var limit = new CancellationTokenSource(CleanupTimeLimit);
+        try
+        {
+            await _client.DeleteObjectAsync(_config.Bucket, key, limit.Token);
+        }
+        catch (Exception e) when (IsCallFailure(e))
+        {
+            // The probe object is left for the bucket's owner.
+        }
+    }
+
+    // What the SDK throws for a call that did not work. A timeout surfaces as a TimeoutException or as a cancellation.
+    private static bool IsCallFailure(Exception e)
         => e is AmazonServiceException or AmazonClientException or HttpRequestException or IOException or TimeoutException
-            || (e is OperationCanceledException && !cancellationToken.IsCancellationRequested);
+            or OperationCanceledException;
+
+    // A cancellation the caller asked for is not the destination's failure.
+    private static bool IsDestinationFailure(Exception e, CancellationToken cancellationToken)
+        => IsCallFailure(e) && !(e is OperationCanceledException && cancellationToken.IsCancellationRequested);
 
     private async Task AbortQuietlyAsync(string key, string uploadId)
     {
+        using var limit = new CancellationTokenSource(CleanupTimeLimit);
         try
         {
-            await _client.AbortMultipartUploadAsync(_config.Bucket, key, uploadId);
+            await _client.AbortMultipartUploadAsync(_config.Bucket, key, uploadId, limit.Token);
         }
-        catch (Exception e) when (e is AmazonServiceException or AmazonClientException or HttpRequestException)
+        catch (Exception e) when (IsCallFailure(e))
         {
             // The upload's own failure is the one to report; an unaborted upload is cleaned up by the bucket's lifecycle rules.
         }
@@ -227,9 +257,29 @@ public sealed partial class S3BackupDestination : IBackupDestination
         var detail = e switch
         {
             AmazonServiceException s => $"{SafeCode(s.ErrorCode)}, HTTP {(int)s.StatusCode}",
+            // The SDK's one type for what it could not even send; its text says which, and is not repeated.
+            AmazonClientException when _config.AccessKeyId is null or "" => $"{e.GetType().Name}: no access key is set, so check that AWS credentials are available",
+            AmazonClientException => $"{e.GetType().Name}: check the endpoint URL and the credentials",
             _ => e.GetType().Name,
         };
-        return $"S3 {step} on bucket '{_config.Bucket}' failed ({detail}).";
+        return $"S3 {step} on bucket '{_config.Bucket}' failed ({string.Join(", ", Causes(e).Prepend(detail))}).";
+    }
+
+    // Why a connection failed, as the names of the runtime's own error codes: never an exception's text.
+    private static IEnumerable<string> Causes(Exception e)
+    {
+        for (var cause = e; cause is not null; cause = cause.InnerException)
+        {
+            if (cause is HttpRequestException { HttpRequestError: not HttpRequestError.Unknown } request)
+            {
+                yield return request.HttpRequestError.ToString();
+            }
+
+            if (cause is SocketException socket)
+            {
+                yield return socket.SocketErrorCode.ToString();
+            }
+        }
     }
 
     // The server writes the error code too, so only something shaped like one, holding neither key, is repeated.
@@ -240,6 +290,6 @@ public sealed partial class S3BackupDestination : IBackupDestination
 
     private static bool Holds(string text, string? secret) => !string.IsNullOrEmpty(secret) && text.Contains(secret, StringComparison.Ordinal);
 
-    [GeneratedRegex("^[A-Za-z0-9.]{1,64}$", RegexOptions.None, 1000)]
+    [GeneratedRegex(@"^[A-Za-z0-9.]{1,64}\z", RegexOptions.None, 1000)]
     private static partial Regex ErrorCodeShape();
 }

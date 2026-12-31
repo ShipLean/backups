@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using Amazon.Runtime;
 using Amazon.S3;
 using Amazon.S3.Model;
 using ShipLean.Backups.Destinations.S3;
@@ -90,6 +91,9 @@ public class S3BackupDestinationTests
         new Uri(settings.Config.ServiceURL).ShouldBe(new Uri("https://s3.example.test"));
         settings.Config.AuthenticationRegion.ShouldBe("eu-west-1");
         settings.Credentials.ShouldNotBeNull();
+        // Some S3-compatible services refuse the SDK's default checksums.
+        settings.Config.RequestChecksumCalculation.ShouldBe(RequestChecksumCalculation.WHEN_REQUIRED);
+        settings.Config.ResponseChecksumValidation.ShouldBe(ResponseChecksumValidation.WHEN_REQUIRED);
     }
 
     [Test]
@@ -224,6 +228,8 @@ public class S3BackupDestinationTests
 
     [TestCase("not a url:the-password@", "eu-west-1")]
     [TestCase(null, "the-password/x")]
+    [TestCase("ftp://the-password@s3.example.test", "eu-west-1")]
+    [TestCase("the-password.example.test:9000", "eu-west-1")]
     public void Create_WhenEndpointOrRegionInvalid_ShouldThrowWithoutRepeatingIt(string? endpointUrl, string region)
     {
         var config = new S3DestinationConfig(region, endpointUrl, "b", "", false, "id", "secret");
@@ -256,17 +262,18 @@ public class S3BackupDestinationTests
 
     // The server's own error text holds both keys and a signed URL, in the message and in the error code.
     [TestCase("AccessDenied", "AccessDenied, HTTP 403")]
-    [TestCase(RefusingS3Server.SecretKey, "error, HTTP 403")]
-    [TestCase(RefusingS3Server.AccessKeyId, "error, HTTP 403")]
+    [TestCase("AccessDenied\n", "error, HTTP 403")]
+    [TestCase(ScriptedS3Server.SecretKey, "error, HTTP 403")]
+    [TestCase(ScriptedS3Server.AccessKeyId, "error, HTTP 403")]
     [TestCase("https://s3.example.test/b?X-Amz-Signature=abc123", "error, HTTP 403")]
     public async Task Messages_WhenACallFails_ShouldHoldNoSecret(string errorCode, string detail)
     {
-        using var server = new RefusingS3Server(errorCode);
+        using var server = ScriptedS3Server.Refusing(errorCode);
         var config = server.Config;
         // The server does send them: the SDK's own exception shows it.
         using var client = TestServers.CreateClient(config);
         var raw = await Should.ThrowAsync<AmazonS3Exception>(() => client.DeleteObjectAsync(config.Bucket, "a"));
-        raw.ToString().ShouldContain(RefusingS3Server.SecretKey);
+        raw.ToString().ShouldContain(ScriptedS3Server.SecretKey);
         await using var destination = new S3BackupDestination(config, Options, PartSize);
 
         var thrown = new List<BackupDestinationException>
@@ -289,9 +296,9 @@ public class S3BackupDestinationTests
 
         // ToString is what a log shows: the message and every inner exception.
         var texts = thrown.Select(e => e.ToString()).Append(probe.Message).ToList();
-        texts.ShouldAllBe(text => !text.Contains(RefusingS3Server.SecretKey, StringComparison.Ordinal));
-        texts.ShouldAllBe(text => !text.Contains(RefusingS3Server.AccessKeyId, StringComparison.Ordinal));
+        texts.ShouldAllBe(text => !text.Contains(ScriptedS3Server.SecretKey, StringComparison.Ordinal));
+        texts.ShouldAllBe(text => !text.Contains(ScriptedS3Server.AccessKeyId, StringComparison.Ordinal));
         texts.ShouldAllBe(text => !text.Contains("X-Amz-", StringComparison.Ordinal));
-        probe.Message.ShouldBe($"S3 write on bucket 'refused' failed ({detail}).");
+        probe.Message.ShouldBe($"S3 write on bucket 'scripted' failed ({detail}).");
     }
 }
