@@ -6,6 +6,7 @@ namespace ShipLean.Backups;
 // A key in both lists is a key in use, and its copies stay. A source without versions never uses a deleted key again.
 // The bucket holds the newest version of a file, not its history: an older database restored later gets that version. Only
 // with CopyAgain can an older generation still hold an older one, until that generation goes as a whole.
+// With InRunArchive a key holds no line feed, which an archive can't store. A key that is listed twice is copied once.
 public interface IBackupFileSource
 {
     BackupFileRules Rules { get; }
