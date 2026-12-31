@@ -183,10 +183,7 @@ public class PostgresServerCopyTests
     [Test]
     public async Task Copy_WhenTheDatabaseIsNotUtf8_ShouldStillDropTheExcludedRows()
     {
-        var server = await TestServers.NewDatabaseAsync();
-        var name = $"backups_test_latin1_{Guid.NewGuid():N}";
-        await RunSqlAsync(server, $"CREATE DATABASE {name} ENCODING 'LATIN1' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0");
-        var source = new NpgsqlConnectionStringBuilder(server) { Database = name }.ConnectionString;
+        var source = await TestServers.NewDatabaseAsync("ENCODING 'LATIN1' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0");
         await RunSqlAsync(source, "CREATE TABLE \"sécret\" (id int); INSERT INTO \"sécret\" VALUES (1), (2)");
         await RunSqlAsync(source, "CREATE TABLE kept (name text); INSERT INTO kept VALUES ('café')");
 
@@ -199,10 +196,7 @@ public class PostgresServerCopyTests
     [Test]
     public async Task Copy_WhenRowsAreLeftOutOfASqlAsciiDatabase_ShouldNotFailOnItsBytes()
     {
-        var server = await TestServers.NewDatabaseAsync();
-        var name = $"backups_test_ascii_{Guid.NewGuid():N}";
-        await RunSqlAsync(server, $"CREATE DATABASE {name} ENCODING 'SQL_ASCII' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0");
-        var source = new NpgsqlConnectionStringBuilder(server) { Database = name }.ConnectionString;
+        var source = await TestServers.NewDatabaseAsync("ENCODING 'SQL_ASCII' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0");
         await RunSqlAsync(source, "CREATE TABLE session (id int); INSERT INTO session VALUES (1), (2)");
         await RunSqlAsync(source, "CREATE TABLE kept (name text); INSERT INTO kept VALUES (E'caf\\351')");
         using var output = new MemoryStream();
