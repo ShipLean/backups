@@ -182,10 +182,13 @@ public sealed class BackupScheduleService(
         }
         if (_countFrom is null)
         {
-            _countFrom = now;
-            logger.LogWarning("A backup or a save is recorded at {Recorded:O}, later than now: a clock was ahead. The schedule counts from now", recorded);
+            // From the save, so that an occurrence missed while the app was down is still made up; one that has a row
+            // already is not run again. A save that is itself ahead says nothing, and only saving again helps.
+            _countFrom = savedAt <= limit ? savedAt : now;
+            logger.LogWarning(
+                "A backup or a save is recorded at {Recorded:O}, later than now: a clock was ahead. The schedule goes on without it. Save the backup settings again if they were saved while the clock was ahead", recorded);
         }
-        // A save made with the clock right still wins.
+        // A later save made with the clock right still wins.
         return savedAt <= limit && savedAt > _countFrom.Value ? savedAt : _countFrom.Value;
     }
 

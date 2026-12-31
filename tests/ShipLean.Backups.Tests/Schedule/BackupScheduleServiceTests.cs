@@ -239,6 +239,28 @@ public class BackupScheduleServiceTests : BackupScheduleFixture
         run.ScheduledFor.ShouldBe(Three);
     }
 
+    // An app that is off at night makes up the night's run when it starts, also after a clock that was once ahead.
+    [Test]
+    public async Task Schedule_WhenAClockWasAheadAndTheAppIsOffAtNight_ShouldRunOnceEachMorning()
+    {
+        var ahead = Start.AddYears(10);
+        await Store.RecordSkippedAsync(BackupRuns.Skipped(ahead, ahead), CancellationToken.None);
+        Configs.Config = Config(cron: "0 2 * * *");
+
+        for (var day = 0; day < 5; day++)
+        {
+            Time.Advance(TimeSpan.FromDays(1));
+            var instance = await StartedAsync();
+            await instance.Clock.NextSleepAsync();
+            await Probe.NextEndAsync();
+            await StopAsync(instance);
+        }
+
+        var first = new DateTimeOffset(2026, 10, 25, 2, 0, 0, TimeSpan.Zero);
+        Rows().Where(r => r.State == BackupRunState.Succeeded).Select(r => r.ScheduledFor)
+            .ShouldBe(Enumerable.Range(0, 5).Select(day => (DateTimeOffset?)first.AddDays(day)));
+    }
+
     [Test]
     public async Task Schedule_WhenAClockWasTenYearsAhead_ShouldKeepRunningDaily()
     {
