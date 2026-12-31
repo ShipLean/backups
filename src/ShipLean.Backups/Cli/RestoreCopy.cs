@@ -20,6 +20,7 @@ internal sealed record RestoreCopy(string Path, string? Key, string? Version, in
     }
 
     // One of the app's own database dumps, where the destination keeps it. An archive isn't one: it holds files too.
+    // Nor is a file whose own key looks like a dump's.
     public static bool IsDatabase(BackupObjectNames names, string path)
     {
         var full = Slashed(path);
@@ -28,7 +29,8 @@ internal sealed record RestoreCopy(string Path, string? Key, string? Version, in
         return folder > 0
             && folder + "database/".Length == file
             && !full.EndsWith($".tar{CliFiles.Suffix}", StringComparison.Ordinal)
-            && names.TryParseRun(full[..folder], full, out _);
+            && names.TryParseRun(full[..folder], full, out _)
+            && From(path).Key is null;
     }
 
     // The newest copy of a key first: a later version, any version before none, then a later generation.
