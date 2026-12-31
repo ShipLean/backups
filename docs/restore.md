@@ -1,6 +1,6 @@
 # Restore guide
 
-Copy this page into your app's docs. Replace `myapp` with your app's image and product name, `MYAPP_BACKUP_` with its settings prefix and `MYAPP_FILES_ROOT` with the settings of its file store, and delete the parts your app doesn't use.
+Copy this page into your app's docs. Replace `myapp` with your app's image and product name, `MYAPP_BACKUP_` with its settings prefix `MYAPP_FILES_ROOT` with the settings of its file store, `backup_settings` and `enabled` with the table and column that switch the backup schedule on, and `1654:1654` with the user and group the app runs as. Then delete the parts your app doesn't use.
 
 This guide gets you from a backup to a running app on a new server.
 
@@ -92,12 +92,12 @@ The dump has no owners or grants, so everything belongs to the user you restore 
 **SQLite.** With the app stopped, move the old database and its `-wal` and `-shm` files out of the way. An old `-wal` file left beside the restored database is replayed into it without an error. Then put the copy in place, with the owner the app needs:
 
 ```sh
-mkdir -p /data/old && mv /data/app.db* /data/old/
+mkdir /data/old && mv /data/app.db* /data/old/
 cp restore/database.sqlite /data/app.db
 sqlite3 /data/app.db "PRAGMA integrity_check"
 ```
 
-The last command prints `ok`. On a new server there is nothing to move, so skip the first line. Rows that pointed at rows left out of backups point at nothing now.
+The last command prints `ok`. On a new server there is nothing to move, so skip the first line. If `mkdir` says the folder exists, you did this step before: use another folder name, so that you don't overwrite the original. Rows that pointed at rows left out of backups point at nothing now.
 
 ## 6. Switch the backup schedule off
 
@@ -161,12 +161,12 @@ The run that made your backup was still going when the database was copied, so t
 
 Do this after every restore, also of the newest backup: file versions and passphrase generations that the old place already holds would be used again, and the new files would be skipped without an error.
 
-1. In the backup settings, set a new, empty prefix, bucket or folder. If the S3 key's policy is limited to a prefix, allow the new one first.
+1. In the backup settings, set a new, empty prefix, bucket or folder. It must not be inside the old one: deleting the old place would delete the new backups too. After `myapp/`, use a prefix such as `second-myapp/`, not `myapp/new/`, and not `myapp-2/` either, which a delete of `myapp` without the slash also takes. If the old backups have no prefix, use another bucket. If the S3 key's policy is limited to a prefix, allow the new one first.
 2. Switch the schedule on, save and run **Back up now**.
 3. Wait until the new place has a complete backup: the run succeeded, and the backup is there. Don't go by the health line, which can say all is well because of a backup in the old place.
-4. Then delete the old place by hand. The app no longer prunes it, and it still holds deleted files and the backup you restored from.
 
-A restored older database can list files that were deleted since it was backed up. If the app treats an unreadable file as a failure, the run fails and names the first such file: `File '<key>' is listed but can't be read.` In the app, delete the record that refers to it, or add the file again, and run **Back up now** again. Repeat until the run succeeds.
+   A restored older database can list files that were deleted since it was backed up. If the app treats an unreadable file as a failure, the run fails and names the first such file: `File '<key>' is listed but can't be read.` In the app, delete the record that refers to it, or add the file again, and run **Back up now** again. Repeat until the run succeeds.
+4. Keep the old place until you are sure that every file and record you need is back. Then delete it by hand: the app no longer prunes it, and it still holds deleted files and the backup you restored from.
 
 Last, delete the `restore/` folder, which holds your data unencrypted.
 
