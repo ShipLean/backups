@@ -154,7 +154,7 @@ internal sealed class SqliteBackupDatabase(
             throw new DatabaseCopyException("The SQLite database is in memory, and only one in a file can be copied.");
         }
 
-        live.DataSource = SqliteDataSource.WithoutCache(live.DataSource);
+        live.DataSource = SqliteDataSource.WithoutCacheAndMode(live.DataSource);
         live.Mode = SqliteOpenMode.ReadOnly;
         live.Cache = SqliteCacheMode.Private;
         live.Pooling = false;

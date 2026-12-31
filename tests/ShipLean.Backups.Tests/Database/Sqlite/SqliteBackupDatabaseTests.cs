@@ -496,6 +496,20 @@ public class SqliteBackupDatabaseTests
         Run(writer, "ROLLBACK");
     }
 
+    [TestCase("rw")]
+    [TestCase("rwc")]
+    [TestCase("ro")]
+    public async Task Copy_WhenTheDataSourceSetsAnAccessMode_ShouldCopyAllTheSame(string mode)
+    {
+        Notes();
+        using var output = new MemoryStream();
+
+        await Connected($"Data Source=file:{live}?mode={mode}").CopyAsync(output, CancellationToken.None);
+
+        output.Length.ShouldBeGreaterThan(0);
+        TempFiles().ShouldBeEmpty();
+    }
+
     [Test]
     public async Task Copy_WhenAPasswordCantBeUsed_ShouldFailWithoutQuotingIt()
     {

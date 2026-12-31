@@ -16,7 +16,8 @@ internal static class SqliteDataSource
             || Parameters(parts).Contains("mode=memory", StringComparer.OrdinalIgnoreCase);
     }
 
-    public static string WithoutCache(string dataSource)
+    // The copy opens the database with a cache and an access mode of its own.
+    public static string WithoutCacheAndMode(string dataSource)
     {
         if (!IsUri(dataSource))
         {
@@ -24,7 +25,9 @@ internal static class SqliteDataSource
         }
 
         var parts = dataSource.Split('?', 2);
-        var kept = Parameters(parts).Where(parameter => !parameter.StartsWith("cache=", StringComparison.OrdinalIgnoreCase));
+        var kept = Parameters(parts)
+            .Where(parameter => !parameter.StartsWith("cache=", StringComparison.OrdinalIgnoreCase)
+                && !parameter.StartsWith("mode=", StringComparison.OrdinalIgnoreCase));
         return $"{parts[0]}?{string.Join('&', kept)}";
     }
 
