@@ -300,12 +300,113 @@ public class SqliteBackupDatabaseTests
     public async Task Copy_WhenTheConnectionStringIsUnusable_ShouldFailWithoutQuotingIt(string connectionString)
     {
         using var output = new MemoryStream();
-        var database = new SqliteBackupDatabase(connectionString, new SqliteCopyOptions(), Files());
+        var database = new SqliteBackupDatabase(connectionString, new SqliteCopyOptions(), Files(), TimeProvider.System);
 
         var failure = await Should.ThrowAsync<DatabaseCopyException>(() => database.CopyAsync(output, CancellationToken.None));
 
         failure.ToString().ShouldNotContain("hunter", Case.Insensitive);
         output.Length.ShouldBe(0);
+    }
+
+    [Test]
+    public async Task Copy_WhenRowidsHaveGaps_ShouldKeepThem()
+    {
+        using var app = Open(live);
+        Run(app, """
+            CREATE TABLE bare(t);
+            INSERT INTO bare(rowid, t) VALUES(2, 'beta'), (3, 'gamma'), (900, 'delta');
+            CREATE TABLE indexed(t UNIQUE);
+            INSERT INTO indexed(rowid, t) VALUES(2, 'beta'), (900, 'delta');
+            CREATE VIRTUAL TABLE search USING fts5(t, content='bare');
+            INSERT INTO search(search) VALUES('rebuild');
+            """);
+
+        var copy = await CopyAsync();
+
+        Rows(copy, "SELECT rowid FROM bare ORDER BY rowid").ShouldBe(["2", "3", "900"]);
+        Rows(copy, "SELECT rowid FROM indexed ORDER BY rowid").ShouldBe(["2", "900"]);
+        Rows(copy, "SELECT t FROM search WHERE search MATCH 'beta'").ShouldBe(["beta"]);
+    }
+
+    [TestCase("Data Source={0};Cache=Shared")]
+    [TestCase("Data Source=file:{0}?cache=shared")]
+    public async Task Copy_WhenTheAppSharesItsCache_ShouldNotJoinIt(string format)
+    {
+        var connectionString = string.Format(System.Globalization.CultureInfo.InvariantCulture, format, live);
+        using var writer = new SqliteConnection(connectionString + ";Pooling=False");
+        await writer.OpenAsync();
+        Run(writer, "PRAGMA journal_mode=WAL; CREATE TABLE notes(t); INSERT INTO notes VALUES('committed'); BEGIN; INSERT INTO notes VALUES('open')");
+        var path = Path.Combine(root, "copy.db");
+
+        await using (var output = File.Create(path))
+        {
+            await Connected(connectionString).CopyAsync(output, CancellationToken.None);
+        }
+
+        Rows(path, "SELECT t FROM notes").ShouldBe(["committed"]);
+        Run(writer, "ROLLBACK");
+    }
+
+    [Test]
+    public async Task Copy_WhenAPasswordCantBeUsed_ShouldFailWithoutQuotingIt()
+    {
+        Notes();
+        using var output = new MemoryStream();
+
+        var failure = await Should.ThrowAsync<DatabaseCopyException>(
+            () => Connected($"Data Source={live};Password=hunter2").CopyAsync(output, CancellationToken.None));
+
+        failure.ToString().ShouldNotContain("hunter2");
+        output.Length.ShouldBe(0);
+        TempFiles().ShouldBeEmpty();
+    }
+
+    [TestCase("Data Source=:memory:")]
+    [TestCase("Data Source=live.db;Mode=Memory")]
+    [TestCase("Data Source=file::memory:")]
+    [TestCase("Data Source=file:")]
+    [TestCase("Data Source=file:shared?mode=memory&cache=shared")]
+    public async Task Copy_WhenTheDatabaseIsInMemory_ShouldFail(string connectionString)
+    {
+        using var output = new MemoryStream();
+
+        var failure = await Should.ThrowAsync<DatabaseCopyException>(() => Connected(connectionString).CopyAsync(output, CancellationToken.None));
+
+        failure.Message.ShouldContain("in memory");
+        output.Length.ShouldBe(0);
+    }
+
+    [Test]
+    public async Task Copy_WhenCancelledWhileTheSourceIsLocked_ShouldReturnSoon()
+    {
+        Notes();
+        using var app = Open(live);
+        Run(app, "BEGIN EXCLUSIVE");
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+        using var output = new MemoryStream();
+        var started = TimeProvider.System.GetTimestamp();
+
+        await Should.ThrowAsync<OperationCanceledException>(
+            () => Connected($"Data Source={live};Default Timeout=0").CopyAsync(output, cancellation.Token));
+
+        TimeProvider.System.GetElapsedTime(started).ShouldBeLessThan(TimeSpan.FromSeconds(5));
+        TempFiles().ShouldBeEmpty();
+    }
+
+    [Test]
+    public async Task Copy_WhenTheSourceStaysLocked_ShouldGiveUp()
+    {
+        Notes();
+        using var app = Open(live);
+        Run(app, "BEGIN EXCLUSIVE");
+        using var output = new MemoryStream();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+
+        var failure = await Should.ThrowAsync<DatabaseCopyException>(
+            () => Connected($"Data Source={live};Default Timeout=0", new HurriedClock()).CopyAsync(output, timeout.Token));
+
+        failure.Message.ShouldContain("locked");
+        TempFiles().ShouldBeEmpty();
     }
 
     [Test]
@@ -371,7 +472,10 @@ public class SqliteBackupDatabaseTests
     }
 
     private SqliteBackupDatabase Database(params string[] excluded) =>
-        new($"Data Source={live}", new SqliteCopyOptions { ExcludeRowsOf = excluded }, Files());
+        new($"Data Source={live}", new SqliteCopyOptions { ExcludeRowsOf = excluded }, Files(), TimeProvider.System);
+
+    private SqliteBackupDatabase Connected(string connectionString, TimeProvider? clock = null) =>
+        new(connectionString, new SqliteCopyOptions(), Files(), clock ?? TimeProvider.System);
 
     private async Task<string> CopyAsync(params string[] excluded)
     {
@@ -385,6 +489,16 @@ public class SqliteBackupDatabaseTests
         Directory.GetFiles(temp)
             .Select(path => (Path.GetFileName(path), Mode(path)))
             .ToList();
+
+    // Ten seconds pass between one look at the time and the next.
+    private sealed class HurriedClock : TimeProvider
+    {
+        private long seconds;
+
+        public override long TimestampFrequency => 1;
+
+        public override long GetTimestamp() => Interlocked.Add(ref seconds, 10);
+    }
 
     // Looks at the world when the copy starts to be written out.
     private sealed class ProbeStream(Action onWrite) : MemoryStream
