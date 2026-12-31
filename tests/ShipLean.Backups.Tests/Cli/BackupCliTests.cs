@@ -340,6 +340,26 @@ public class BackupCliTests
         run.Output.ShouldContain("Restored 1, skipped 0 (already in the store), failed 1.");
     }
 
+    [Test]
+    public async Task RestoreBlobs_WhenTheStoreRefusesAFileOfAnArchive_ShouldRestoreTheRest()
+    {
+        var source = Encrypted("in/run.tar.slbk", await ArchiveAsync(), Passphrase);
+        var probe = new ProbeTarget(_store, key =>
+        {
+            if (key == "attachments/one")
+            {
+                throw new IOException("disk full");
+            }
+        });
+
+        var run = await RunAsync(["restore-blobs", "--in", source], open: _ => probe);
+
+        run.Exit.ShouldBe(1);
+        run.Error.ShouldContain("the blob store refused 'attachments/one'");
+        await AssertBlobAsync("attachments/two", "text/plain", "second");
+        run.Output.ShouldContain("Restored 1, skipped 0 (already in the store), failed 1.");
+    }
+
     [TestCase(false)]
     [TestCase(true)]
     public async Task RestoreBlobs_WhenStopped_ShouldExitOneAndLeaveNoTempFile(bool archive)

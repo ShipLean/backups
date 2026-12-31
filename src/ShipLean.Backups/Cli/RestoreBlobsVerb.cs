@@ -62,7 +62,7 @@ internal sealed class RestoreBlobsVerb(
                 await error.WriteLineAsync($"{path}: {ex.Message}");
                 if (ex is InvalidDataException && path.EndsWith(ArchiveSuffix, StringComparison.Ordinal))
                 {
-                    await error.WriteLineAsync($"If this is a backup's archive, give the file itself as --in to restore the files in it.");
+                    await error.WriteLineAsync("If this is a backup's archive, give the file itself as --in to restore the files in it.");
                 }
             }
         }
