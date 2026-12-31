@@ -14,6 +14,11 @@ public sealed class GatedStream : ForwardOnlyStream
 
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
+        if (buffer.IsEmpty)
+        {
+            return 0;
+        }
+
         if (!_gaveByte)
         {
             _gaveByte = true;
@@ -22,7 +27,7 @@ public sealed class GatedStream : ForwardOnlyStream
         }
 
         _paused.TrySetResult();
-        await _release.Task;
+        await await Task.WhenAny(_release.Task, Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken));
         return 0;
     }
 

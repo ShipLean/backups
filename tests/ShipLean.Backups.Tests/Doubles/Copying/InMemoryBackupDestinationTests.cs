@@ -19,6 +19,36 @@ public class InMemoryBackupDestinationTests
     }
 
     [Test]
+    public async Task StopFailing_WhenTheStepFailed_ShouldWorkAgain()
+    {
+        var destination = new InMemoryBackupDestination();
+        destination.Fail(BackupProbeResult.DeleteStep);
+
+        destination.StopFailing(BackupProbeResult.DeleteStep);
+
+        await Should.NotThrowAsync(() => destination.DeleteAsync("a", CancellationToken.None));
+    }
+
+    [Test]
+    public async Task Probe_WhenTheReadStepFails_ShouldLeaveNoTestObject()
+    {
+        var destination = new InMemoryBackupDestination();
+        await destination.PutAsync("kept", new MemoryStream([1]), CancellationToken.None);
+        destination.Fail(BackupProbeResult.ReadStep);
+
+        await destination.ProbeAsync(CancellationToken.None);
+
+        destination.StopFailing(BackupProbeResult.ReadStep);
+        var keys = new List<string>();
+        await foreach (var item in destination.ListAsync("", CancellationToken.None))
+        {
+            keys.Add(item.Key);
+        }
+
+        keys.ShouldBe(["kept"]);
+    }
+
+    [Test]
     public void Fail_WhenTheStepIsUnknown_ShouldThrow()
     {
         var destination = new InMemoryBackupDestination();

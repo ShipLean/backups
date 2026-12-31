@@ -4,7 +4,7 @@ using System.Runtime.CompilerServices;
 namespace ShipLean.Backups.Testing.Copying;
 
 // A dictionary-backed IBackupDestination for tests. Fail(step) makes that step fail from then on, in calls and in the
-// probe: write fails PutAsync, read fails ExistsAsync and ListAsync, delete fails DeleteAsync. Steps add up, so
+// probe, until StopFailing(step): write fails PutAsync, read fails ExistsAsync and ListAsync, delete fails DeleteAsync. Steps add up, so
 // failing all three makes a destination nothing works on. Disposing it does nothing.
 public sealed class InMemoryBackupDestination : IBackupDestination
 {
@@ -23,6 +23,9 @@ public sealed class InMemoryBackupDestination : IBackupDestination
 
         _failing[step] = true;
     }
+
+    // Lets the step work again.
+    public void StopFailing(string step) => _failing.TryRemove(step, out _);
 
     // The bytes stored at key; KeyNotFoundException when it holds nothing.
     public byte[] Read(string key) => _objects[key];
@@ -80,7 +83,7 @@ public sealed class InMemoryBackupDestination : IBackupDestination
                 {
                     if (!await ExistsAsync(key, cancellationToken))
                     {
-                        return new BackupProbeResult(false, step, "The test object was not there after writing it.");
+                        return await FailedProbeAsync(key, step, "The test object was not there after writing it.", cancellationToken);
                     }
                 }
                 else
@@ -90,11 +93,29 @@ public sealed class InMemoryBackupDestination : IBackupDestination
             }
             catch (BackupDestinationException e)
             {
-                return new BackupProbeResult(false, step, e.Message);
+                return await FailedProbeAsync(key, step, e.Message, cancellationToken);
             }
         }
 
         return new BackupProbeResult(true, null, "Wrote, read and deleted a test object.");
+    }
+
+    // The test object is not left behind when it can still be deleted.
+    private async Task<BackupProbeResult> FailedProbeAsync(string key, string step, string message, CancellationToken cancellationToken)
+    {
+        if (step == BackupProbeResult.ReadStep)
+        {
+            try
+            {
+                await DeleteAsync(key, cancellationToken);
+            }
+            catch (BackupDestinationException)
+            {
+                // The read failure is the result; a delete that fails too has nothing to add.
+            }
+        }
+
+        return new BackupProbeResult(false, step, message);
     }
 
     private void Check(string step, string key)

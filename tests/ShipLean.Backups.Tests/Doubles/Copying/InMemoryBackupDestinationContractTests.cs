@@ -6,6 +6,11 @@ public class InMemoryBackupDestinationContractTests : BackupDestinationContract
 {
     protected override IBackupDestination Create() => new InMemoryBackupDestination();
 
+    protected override bool CanReadBack => true;
+
+    protected override Task<byte[]> ReadBackAsync(IBackupDestination destination, string key) =>
+        Task.FromResult(((InMemoryBackupDestination)destination).Read(key));
+
     protected override IBackupDestination CreateUnreachable()
     {
         var destination = new InMemoryBackupDestination();

@@ -2,7 +2,8 @@ using System.Text;
 namespace ShipLean.Backups.Testing.Copying;
 
 // Behaviour every IBackupDestination must have, whatever it writes to. Create may hand every test the same destination
-// (one bucket for the class): each test works under its own key root.
+// (one bucket for the class): each test works under its own key root. The tests dispose nothing: the subclass creates
+// the destinations, so it disposes what Create and CreateUnreachable return, in a tear-down.
 [TestFixture]
 public abstract class BackupDestinationContract
 {
@@ -11,6 +12,14 @@ public abstract class BackupDestinationContract
     // A destination every call fails on: in memory, Fail on every step; for a real store, say, keys it refuses (a bucket
     // that doesn't exist won't do for S3, where HEAD on it reads as a missing key).
     protected abstract IBackupDestination CreateUnreachable();
+
+    // IBackupDestination can't read an object back. A subclass that has its own way says so and gives the bytes, and
+    // the tests then compare them and not only the size.
+    protected virtual bool CanReadBack => false;
+
+    // Only called when CanReadBack.
+    protected virtual Task<byte[]> ReadBackAsync(IBackupDestination destination, string key) =>
+        throw new NotSupportedException("Override ReadBackAsync when CanReadBack is true.");
 
     [Test]
     public async Task Put_WhenExistsChecked_ShouldBeTrue()
@@ -75,6 +84,22 @@ public abstract class BackupDestinationContract
         var listed = await ListAsync(destination, root);
 
         listed.ShouldBe([new BackupObject(root + "a.slbk", 6)]);
+    }
+
+    [Test]
+    public async Task Put_WhenContentIsLargeAndBinary_ShouldStoreItAll()
+    {
+        var destination = Create();
+        var key = Root() + "a.slbk";
+        var content = new byte[300_000];
+        new Random(5).NextBytes(content);
+        (content[0], content[1], content[2]) = (0x00, 0xFF, 0xFE);
+
+        await destination.PutAsync(key, new MemoryStream(content), CancellationToken.None);
+
+        (await ListAsync(destination, key)).ShouldBe([new BackupObject(key, content.Length)]);
+        var stored = CanReadBack ? await ReadBackAsync(destination, key) : content;
+        stored.ShouldBe(content);
     }
 
     [Test]

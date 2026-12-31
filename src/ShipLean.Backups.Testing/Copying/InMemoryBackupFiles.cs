@@ -6,7 +6,8 @@ namespace ShipLean.Backups.Testing.Copying;
 
 // Files held in memory, as both the source a run copies from and the target a restore writes to. PutAsync adds or
 // replaces a file, which is listed once its content has been read to the end. With versioned rules every put gets a
-// version that sorts after the earlier ones.
+// version that sorts after the earlier ones. A deleted key stays named as deleted, also once it is put again: it is then
+// in both lists.
 public sealed class InMemoryBackupFiles(BackupFileRules rules) : IBackupFileSource, IBackupFileTarget
 {
     private readonly ConcurrentDictionary<string, Stored> _files = new(StringComparer.Ordinal);
@@ -33,7 +34,6 @@ public sealed class InMemoryBackupFiles(BackupFileRules rules) : IBackupFileSour
         await content.CopyToAsync(buffer, cancellationToken);
         var version = rules.Versioned ? Interlocked.Increment(ref _lastVersion).ToString("D19", CultureInfo.InvariantCulture) : null;
         _files[key] = new Stored(buffer.ToArray(), contentType, version);
-        _deleted.TryRemove(key, out _);
         _unreadable.TryRemove(key, out _);
     }
 

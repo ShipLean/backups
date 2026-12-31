@@ -5,7 +5,8 @@ namespace ShipLean.Backups.Testing.Copying;
 
 // Behaviour every IBackupFileSource must have. A subclass supplies the source and the app's own ways to change what it
 // reads. A source without versions, or one whose files are never deleted, says so with HasVersions and HasDeletes; its
-// tests then check that it gives no versions and names no deleted key.
+// tests then check that it gives no versions and names no deleted key. An app whose keys or content types are narrower
+// than the ones used here overrides NewKey, LongerKey, ContentType and OtherContentType.
 [TestFixture]
 public abstract partial class BackupFileSourceContract
 {
@@ -16,8 +17,20 @@ public abstract partial class BackupFileSourceContract
 
     protected virtual bool HasDeletes => true;
 
+    // Versioned sources only: false when the app never stores a file under a key it has deleted.
+    protected virtual bool ReusesDeletedKeys => true;
+
+    // Two content types the app can store. An app with only one kind of file returns it for both.
+    protected virtual string ContentType => "text/plain";
+
+    protected virtual string OtherContentType => "image/png";
+
     // A key no test has used, in the form the app's keys have.
     protected virtual string NewKey() => $"contract/{Guid.NewGuid():N}";
+
+    // A key that starts with key and goes on, to see that the two are not mixed up. Null when the app's keys can't do
+    // that, as with keys of a fixed length.
+    protected virtual string? LongerKey(string key) => key + "-longer";
 
     // Stores a new file the way the app does, reading content to its end asynchronously. One test hands in content that
     // stops half-way, to see that the file is not listed before the write is done.
@@ -35,7 +48,7 @@ public abstract partial class BackupFileSourceContract
         string[] keys = [NewKey(), NewKey(), NewKey()];
         foreach (var key in keys)
         {
-            await AddAsync(key, Bytes("one"), "text/plain");
+            await AddAsync(key, Bytes("one"), ContentType);
         }
 
         var listed = await ListAsync();
@@ -50,12 +63,12 @@ public abstract partial class BackupFileSourceContract
     public async Task List_WhenAFileIsReplaced_ShouldGiveALaterVersion()
     {
         var key = NewKey();
-        await AddAsync(key, Bytes("0"), "text/plain");
+        await AddAsync(key, Bytes("0"), ContentType);
         var versions = new List<string?> { await VersionAsync(key) };
 
         for (var i = 1; HasVersions && i <= 11; i++)
         {
-            await ReplaceAsync(key, Bytes($"{i}"), "text/plain");
+            await ReplaceAsync(key, Bytes($"{i}"), ContentType);
             versions.Add(await VersionAsync(key));
         }
 
@@ -94,14 +107,15 @@ public abstract partial class BackupFileSourceContract
     {
         var stored = NewKey();
         var unfinished = NewKey();
-        await AddAsync(stored, Bytes("one"), "text/plain");
+        await AddAsync(stored, Bytes("one"), ContentType);
+        var before = await ListKeysAsync();
         using var gated = new GatedStream();
-        var add = AddAsync(unfinished, gated, "text/plain");
-        IReadOnlyList<BackupFile> during;
+        var add = AddAsync(unfinished, gated, ContentType);
+        IReadOnlyList<string> during;
         try
         {
             await Task.WhenAny(gated.Paused, add);
-            during = await ListAsync();
+            during = await ListKeysAsync();
         }
         finally
         {
@@ -110,48 +124,77 @@ public abstract partial class BackupFileSourceContract
         }
 
         gated.Paused.IsCompleted.ShouldBeTrue("AddAsync finished without reading the content to its end.");
-        during.Select(file => file.Key).ShouldContain(stored);
-        during.Select(file => file.Key).ShouldNotContain(unfinished);
-        (await ListAsync()).Select(file => file.Key).ShouldContain(unfinished);
+        before.ShouldContain(stored);
+        during.ShouldBe(before, ignoreOrder: true);
+        (await ListKeysAsync()).ShouldBe([.. before, unfinished], ignoreOrder: true);
     }
 
     [Test]
     public async Task Open_WhenTheKeyIsListed_ShouldGiveItsBytesTypeAndVersion()
     {
         var key = NewKey();
-        await AddAsync(key, Bytes("the file"), "image/png");
+        var content = Binary(1);
+        await AddAsync(key, new MemoryStream(content), OtherContentType);
         var listed = await VersionAsync(key);
 
         var opened = await OpenAsync(key);
 
-        opened.ShouldBe(("the file", "image/png", listed));
+        opened.Content.ShouldBe(content);
+        (opened.ContentType, opened.Version).ShouldBe((OtherContentType, listed));
     }
 
     [Test]
     public async Task Open_WhenReplacedAfterTheListing_ShouldGiveTheNewBytesAndTheirVersion()
     {
         var key = NewKey();
-        await AddAsync(key, Bytes("old"), "text/plain");
+        var expected = Binary(2);
+        var type = ContentType;
+        await AddAsync(key, new MemoryStream(expected), type);
         var before = await VersionAsync(key);
-        var expected = "old";
-        var type = "text/plain";
         if (HasVersions)
         {
-            (expected, type) = ("new", "image/png");
-            await ReplaceAsync(key, Bytes(expected), type);
+            (expected, type) = (Binary(3), OtherContentType);
+            await ReplaceAsync(key, new MemoryStream(expected), type);
         }
 
         var opened = await OpenAsync(key);
 
-        opened.ShouldBe((expected, type, await VersionAsync(key)));
-        (opened?.Version != before).ShouldBe(HasVersions);
+        opened.Content.ShouldBe(expected);
+        (opened.ContentType, opened.Version).ShouldBe((type, await VersionAsync(key)));
+        (opened.Version != before).ShouldBe(HasVersions);
+    }
+
+    // The bucket may still hold the old version: a new file under the same or an earlier one would never be copied.
+    // Replaced once before the delete, so a count that starts again for a new file is seen.
+    [Test]
+    public async Task List_WhenADeletedKeyComesBack_ShouldGiveALaterVersion()
+    {
+        var key = NewKey();
+        await AddAsync(key, Bytes("first"), ContentType);
+        if (HasVersions)
+        {
+            await ReplaceAsync(key, Bytes("second"), ContentType);
+        }
+
+        var old = await VersionAsync(key);
+        var comesBack = HasVersions && HasDeletes && ReusesDeletedKeys;
+        if (comesBack)
+        {
+            await DeleteAsync(key);
+            await AddAsync(key, Bytes("third"), ContentType);
+        }
+
+        var version = await VersionAsync(key);
+
+        IsRightVersion(version).ShouldBeTrue();
+        (string.CompareOrdinal(old, version) < 0).ShouldBe(comesBack);
     }
 
     [Test]
     public async Task Open_WhenTheKeyIsNotThere_ShouldBeNull()
     {
         var key = NewKey();
-        await AddAsync(key + "-longer", Bytes("one"), "text/plain");
+        await AddAsync(LongerKey(key) ?? NewKey(), Bytes("one"), ContentType);
 
         var opened = await Source.OpenAsync(key, CancellationToken.None);
 
@@ -165,8 +208,8 @@ public abstract partial class BackupFileSourceContract
     {
         var kept = NewKey();
         var deleted = NewKey();
-        await AddAsync(kept, Bytes("one"), "text/plain");
-        await AddAsync(deleted, Bytes("two"), "text/plain");
+        await AddAsync(kept, Bytes("one"), ContentType);
+        await AddAsync(deleted, Bytes("two"), ContentType);
         if (HasDeletes)
         {
             await DeleteAsync(deleted);
@@ -186,6 +229,8 @@ public abstract partial class BackupFileSourceContract
         return listed;
     }
 
+    private async Task<IReadOnlyList<string>> ListKeysAsync() => (await ListAsync()).Select(file => file.Key).ToList();
+
     private async Task<IReadOnlyList<string>> ListDeletedAsync()
     {
         var listed = new List<string>();
@@ -199,20 +244,26 @@ public abstract partial class BackupFileSourceContract
 
     private async Task<string?> VersionAsync(string key) => (await ListAsync()).Single(file => file.Key == key).Version;
 
-    private async Task<(string Text, string ContentType, string? Version)?> OpenAsync(string key)
+    // Fails the test when there is nothing at key.
+    private async Task<(byte[] Content, string ContentType, string? Version)> OpenAsync(string key)
     {
-        var file = await Source.OpenAsync(key, CancellationToken.None);
-        if (file is null)
-        {
-            return null;
-        }
-
+        var file = (await Source.OpenAsync(key, CancellationToken.None)).ShouldNotBeNull();
         await using var content = file.Content;
-        using var reader = new StreamReader(content, Encoding.UTF8);
-        return (await reader.ReadToEndAsync(), file.ContentType, file.Version);
+        using var copy = new MemoryStream();
+        await content.CopyToAsync(copy);
+        return (copy.ToArray(), file.ContentType, file.Version);
     }
 
     private static MemoryStream Bytes(string text) => new(Encoding.UTF8.GetBytes(text));
+
+    // Larger than a copy buffer, and not valid text.
+    private static byte[] Binary(int seed)
+    {
+        var bytes = new byte[300_000];
+        new Random(seed).NextBytes(bytes);
+        (bytes[0], bytes[1], bytes[2]) = (0x00, 0xFF, 0xFE);
+        return bytes;
+    }
 
     [GeneratedRegex(@"^[0-9A-Za-z]{1,32}\z", RegexOptions.None, 1000)]
     private static partial Regex VersionForm();
