@@ -7,16 +7,11 @@ namespace ShipLean.Backups.Database.Postgres;
 
 // Writes `pg_dump --format=custom` of the database the connection string names; the string is asked for on every copy.
 // The binary is <SettingsPrefix>PG_DUMP, or pg_dump on PATH. The rows of the tables in ExcludeRowsOf are left out, and
-// a copy fails when one of them is not there: pg_dump itself says nothing about a name that matches no table.
+// a copy fails when that can't be done or the dump would not restore: pg_dump itself says nothing about either.
 public sealed class PostgresBackupDatabase(
     BackupsOptions options, IConfiguration configuration, Func<string> connectionString, PostgresCopyOptions? copyOptions = null)
     : IBackupDatabase
 {
-    // 'r' a table, 'm' a materialized view, 'p' a partitioned table.
-    private const string TableKind =
-        "SELECT c.relkind::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-        + "WHERE n.nspname = @schema AND c.relname = @table";
-
     private readonly IReadOnlyList<ExcludedTable> _excluded = ExcludedTable.ParseAll(copyOptions);
 
     public string Extension => "dump";
@@ -42,59 +37,26 @@ public sealed class PostgresBackupDatabase(
                 startInfo.ArgumentList.Add($"--exclude-table-data={table.Pattern}");
             }
 
-            await CheckExcludedAsync(connection, cancellationToken);
+            // Only used to leave rows out. It stays open while pg_dump runs, which reads through its snapshot.
+            await using var holder = _excluded.Count == 0
+                ? null
+                : new NpgsqlConnection(new NpgsqlConnectionStringBuilder(connection) { Pooling = false }.ConnectionString);
+            if (holder is not null)
+            {
+                var snapshot = await ExcludedRowsCheck.RunAsync(holder, _excluded, cancellationToken);
+                startInfo.ArgumentList.Add($"--snapshot={snapshot}");
+
+                // pg_dump reads its arguments in the database's encoding unless told: a name outside ASCII would not
+                // match, and its rows would be copied.
+                startInfo.Environment["PGCLIENTENCODING"] = "UTF8";
+            }
+
             var stderr = new PgDumpStderr(new NpgsqlConnectionStringBuilder(connection).Password, connection);
             await RunAsync(startInfo, binary, stderr, output, cancellationToken);
         }
         finally
         {
             home.Delete(recursive: true);
-        }
-    }
-
-    private async Task CheckExcludedAsync(string connection, CancellationToken cancellationToken)
-    {
-        if (_excluded.Count == 0)
-        {
-            return;
-        }
-
-        foreach (var table in _excluded)
-        {
-            var kind = await ReadKindAsync(connection, table, cancellationToken);
-            if (kind == "p")
-            {
-                // pg_dump would take the name and still copy every partition's rows.
-                throw new DatabaseCopyException($"The rows of '{table}' can't be left out: it is partitioned. Name its partitions.");
-            }
-
-            if (kind is not ("r" or "m"))
-            {
-                throw new DatabaseCopyException($"The rows of '{table}' can't be left out: there is no table of that name.");
-            }
-        }
-    }
-
-    private static async Task<string?> ReadKindAsync(string connection, ExcludedTable table, CancellationToken cancellationToken)
-    {
-        try
-        {
-            var unpooled = new NpgsqlConnectionStringBuilder(connection) { Pooling = false };
-            await using var open = new NpgsqlConnection(unpooled.ConnectionString);
-            await open.OpenAsync(cancellationToken);
-            await using var command = new NpgsqlCommand(TableKind, open);
-            command.Parameters.AddWithValue("schema", table.Schema);
-            command.Parameters.AddWithValue("table", table.Name);
-            return (string?)await command.ExecuteScalarAsync(cancellationToken);
-        }
-        catch (Exception exception)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            // The type and the server's code only: a message of the driver can quote the connection string.
-            var code = exception is PostgresException postgres ? $" {postgres.SqlState}" : "";
-            throw new DatabaseCopyException(
-                $"The database could not be checked for the tables to leave out: {exception.GetType().Name}{code}.");
         }
     }
 
@@ -108,7 +70,9 @@ public sealed class PostgresBackupDatabase(
         catch (Win32Exception exception)
         {
             throw new DatabaseCopyException(
-                $"pg_dump was not found at '{binary}'. The image includes it; on a source build set {BinaryKey}.", exception);
+                $"pg_dump could not be started from '{binary}'. Install the PostgreSQL client tools, at least as new as the server, "
+                + $"or set {BinaryKey} to the path of pg_dump.",
+                exception);
         }
 
         var errors = ReadErrorsAsync(process, stderr);

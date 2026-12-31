@@ -28,7 +28,7 @@ public class PgDumpStartInfoTests
     {
         var start = Create(ConnectionOnly);
 
-        start.ArgumentList.ShouldBe(["--format=custom", "--no-owner", "--no-privileges"]);
+        start.ArgumentList.ShouldBe(["--format=custom", "--no-owner", "--no-privileges", "--no-password"]);
         start.Arguments.ShouldNotContain(Secret);
         start.Environment["PGPASSWORD"].ShouldBe(Secret);
         start.Environment["PGHOST"].ShouldBe("db.example");

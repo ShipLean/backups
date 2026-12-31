@@ -6,7 +6,7 @@ namespace ShipLean.Backups.Database.Postgres;
 // Builds the pg_dump process: a cleared environment, then only what the connection string says, so nothing the host
 // has set (PGSERVICE, PGOPTIONS, a passfile, ~/.pgpass) reaches the dump. The password goes in the environment, never
 // on the command line.
-public static class PgDumpStartInfo
+internal static class PgDumpStartInfo
 {
     private const string NotSupported = "is not supported for backups";
 
@@ -52,6 +52,8 @@ public static class PgDumpStartInfo
         startInfo.ArgumentList.Add("--format=custom");
         startInfo.ArgumentList.Add("--no-owner");
         startInfo.ArgumentList.Add("--no-privileges");
+        // Without a password it fails instead of asking on a terminal and waiting.
+        startInfo.ArgumentList.Add("--no-password");
 
         var environment = startInfo.Environment;
         environment.Clear();

@@ -140,7 +140,8 @@ public class PostgresBackupDatabaseTests
             () => PostgresCopies.WithinAsync(database.CopyAsync(new MemoryStream(), CancellationToken.None)));
 
         thrown.Message.ShouldBe(
-            $"pg_dump was not found at '{missing}'. The image includes it; on a source build set MYAPP_BACKUP_PG_DUMP.");
+            $"pg_dump could not be started from '{missing}'. Install the PostgreSQL client tools, at least as new as the server, "
+            + "or set MYAPP_BACKUP_PG_DUMP to the path of pg_dump.");
     }
 
     [Test]

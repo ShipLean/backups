@@ -3,9 +3,9 @@ using System.Text;
 namespace ShipLean.Backups.Database.Postgres;
 
 // What of pg_dump's stderr is kept for a failure message: its own "pg_dump:" lines, the connection string and the
-// password scrubbed from the text after the prefix, 2 KB at most. When the limit is reached the tail is kept (the oldest text is dropped), because
-// the last line is usually the real error.
-public sealed class PgDumpStderr(string? password, string? connectionString = null)
+// password scrubbed from the text after the prefix, 2 KB at most. When the limit is reached the tail is kept (the
+// oldest text is dropped), because the last line is usually the real error.
+internal sealed class PgDumpStderr(string? password, string? connectionString = null)
 {
     public const int MaxBytes = 2048;
     private const string Prefix = "pg_dump:";
