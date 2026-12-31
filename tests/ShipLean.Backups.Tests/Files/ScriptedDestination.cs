@@ -13,7 +13,12 @@ internal sealed class ScriptedDestination(InMemoryBackupDestination inner) : IBa
 
     public int ExistsCalls { get; private set; }
 
-    public int ListCalls { get; private set; }
+    private readonly List<string> _listed = [];
+
+    public int ListCalls => _listed.Count;
+
+    // Every prefix listed, in order.
+    public IReadOnlyList<string> Listed => _listed;
 
     // Runs before each delete.
     public Action<string> Deleting { get; set; } = _ => { };
@@ -22,7 +27,11 @@ internal sealed class ScriptedDestination(InMemoryBackupDestination inner) : IBa
 
     public void Recover() => _failingDeletes.Clear();
 
-    public void Forget() => _writes.Clear();
+    public void Forget()
+    {
+        _writes.Clear();
+        _listed.Clear();
+    }
 
     public Task PutAsync(string key, Stream content, CancellationToken cancellationToken)
     {
@@ -48,7 +57,7 @@ internal sealed class ScriptedDestination(InMemoryBackupDestination inner) : IBa
 
     public IAsyncEnumerable<BackupObject> ListAsync(string prefix, CancellationToken cancellationToken)
     {
-        ListCalls++;
+        _listed.Add(prefix);
         return inner.ListAsync(prefix, cancellationToken);
     }
 

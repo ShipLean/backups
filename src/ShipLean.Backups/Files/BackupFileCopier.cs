@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Logging;
 
 namespace ShipLean.Backups;
@@ -22,9 +24,19 @@ public sealed partial class BackupFileCopier(
         }
 
         var rules = source.Rules;
+        var keepOld = rules.NewPassphrase == NewPassphraseRule.KeepOldCopies;
+
+        // With KeepOldCopies a copy in any generation counts, and older versions go from every generation. Otherwise only
+        // the current one does: older generations open with older passphrases and go as a whole.
+        var layout = BackupObjectNames.FilePrefix(prefix, rules.Versioned);
+        var counted = keepOld ? layout : string.Create(CultureInfo.InvariantCulture, $"{layout}g{generation}/");
 
         // The bucket is listed before the source is read, so a copy made after the source was read is never deleted.
-        var held = await ListCopiesAsync(destination, prefix, rules.Versioned, cancellationToken);
+        var held = new HeldCopies(prefix, rules.Versioned);
+        await foreach (var copy in ListCopiesAsync(destination, prefix, counted, cancellationToken))
+        {
+            held.Add(copy);
+        }
 
         // Deleted keys are read before the files: one put back in between is in both lists, and stays.
         var deleted = new HashSet<string>(StringComparer.Ordinal);
@@ -33,54 +45,63 @@ public sealed partial class BackupFileCopier(
             deleted.Add(key);
         }
 
-        // A deleted file's copies go in both layouts, in case the source has changed whether it has versions.
-        var otherLayout = deleted.Count == 0 ? [] : await ListCopiesAsync(destination, prefix, !rules.Versioned, cancellationToken);
+        // The files are copied as they are listed, unless there is something to delete first.
+        var files = source.ListAsync(cancellationToken);
+        var removed = 0;
+        if (deleted.Count > 0)
+        {
+            // A deleted file's copies go in every generation, and in both layouts in case the source has changed whether
+            // it has versions. Of the generations listed above, only what was seen then goes.
+            var elsewhere = new List<ListedCopy>();
+            var otherLayout = BackupObjectNames.FilePrefix(prefix, !rules.Versioned);
+            string[] folders = keepOld ? [otherLayout] : [layout, otherLayout];
+            foreach (var folder in folders)
+            {
+                var copies = ListCopiesAsync(destination, prefix, folder, cancellationToken)
+                    .Where(copy => deleted.Contains(copy.Key) && !copy.ObjectKey.StartsWith(counted, StringComparison.Ordinal));
+                elsewhere.AddRange(await copies.ToListAsync(cancellationToken));
+            }
 
-        var files = await ListFilesAsync(source, cancellationToken);
+            var listed = await files.ToListAsync(cancellationToken);
+            deleted.ExceptWith(listed.Select(file => file.Key));
+            var doomed = deleted.SelectMany(held.Of)
+                .Concat(elsewhere.Where(copy => deleted.Contains(copy.Key)).Select(copy => copy.ObjectKey));
+            removed = await DeleteAsync(destination, doomed, cancellationToken);
+            files = listed.ToAsyncEnumerable();
+        }
 
-        deleted.ExceptWith(files.Keys);
-        var removed = await DeleteAsync(
-            destination, held.Concat(otherLayout).Where(copy => deleted.Contains(copy.Key)), cancellationToken);
-
-        var copiesByKey = held.ToLookup(copy => copy.Key, StringComparer.Ordinal);
-        var keepOld = rules.NewPassphrase == NewPassphraseRule.KeepOldCopies;
         var copied = 0;
         var missing = 0;
         long bytes = 0;
-        foreach (var (key, listedVersion) in files)
+        await foreach (var file in files.WithCancellation(cancellationToken))
         {
             cancellationToken.ThrowIfCancellationRequested();
-
-            // With KeepOldCopies a copy in any generation counts, and older versions go from every generation. Otherwise
-            // only the current one does: older generations open with older passphrases and go as a whole.
-            var copies = copiesByKey[key].Where(copy => keepOld || copy.Generation == generation).ToList();
-            var version = listedVersion;
-            if (!copies.Exists(copy => string.Equals(copy.Version, listedVersion, StringComparison.Ordinal)))
+            CheckVersion(rules, file.Key, file.Version);
+            var version = file.Version;
+            if (!held.Holds(file))
             {
-                var content = await source.OpenAsync(key, cancellationToken);
+                var content = await source.OpenAsync(file.Key, cancellationToken);
                 if (content is null)
                 {
                     if (rules.Unreadable == UnreadableFileRule.FailRun)
                     {
-                        throw new BackupFileUnreadableException(key);
+                        throw new BackupFileUnreadableException(file.Key);
                     }
 
                     missing++;
                     continue;
                 }
 
-                bytes += await UploadAsync(destination, prefix, generation, passphrase, key, content, cancellationToken);
+                bytes += await UploadAsync(destination, prefix, generation, passphrase, file.Key, content, cancellationToken);
                 copied++;
                 version = content.Version;
+                held.AddUploaded(generation, new BackupFile(file.Key, version));
             }
 
             // Only now that the bucket holds this version. A newer one stays: another run may have made it.
             if (version is not null)
             {
-                removed += await DeleteAsync(
-                    destination,
-                    copies.Where(copy => copy.Version is not null && string.CompareOrdinal(copy.Version, version) < 0),
-                    cancellationToken);
+                removed += await DeleteAsync(destination, held.OlderThan(file.Key, version), cancellationToken);
             }
         }
 
@@ -96,45 +117,45 @@ public sealed partial class BackupFileCopier(
             return 0;
         }
 
-        var unversioned = await ListCopiesAsync(destination, prefix, versioned: false, cancellationToken);
-        var versioned = await ListCopiesAsync(destination, prefix, versioned: true, cancellationToken);
-        return await DeleteAsync(
-            destination,
-            unversioned.Concat(versioned).Where(copy => copy.Generation < current && !kept.Contains(copy.Generation)),
-            cancellationToken);
+        var doomed = new List<string>();
+        foreach (var versioned in new[] { false, true })
+        {
+            var folder = BackupObjectNames.FilePrefix(prefix, versioned);
+            await foreach (var copy in ListCopiesAsync(destination, prefix, folder, cancellationToken))
+            {
+                if (copy.Generation < current && !kept.Contains(copy.Generation))
+                {
+                    doomed.Add(copy.ObjectKey);
+                }
+            }
+        }
+
+        return await DeleteAsync(destination, doomed, cancellationToken);
     }
 
-    // The file copies under one layout's folder. A name that doesn't parse is not ours to count or delete.
-    private static async Task<List<Copy>> ListCopiesAsync(
-        IBackupDestination destination, string prefix, bool versioned, CancellationToken cancellationToken)
+    // The file copies under a folder. A name that doesn't parse is not ours to count or delete.
+    private static async IAsyncEnumerable<ListedCopy> ListCopiesAsync(
+        IBackupDestination destination, string prefix, string folder, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        var copies = new List<Copy>();
-        var listed = destination.ListAsync(BackupObjectNames.FilePrefix(prefix, versioned), cancellationToken);
+        var listed = destination.ListAsync(folder, cancellationToken);
         await foreach (var objectKey in listed.Select(held => held.Key).WithCancellation(cancellationToken))
         {
             if (BackupObjectNames.TryParseFile(prefix, objectKey, out var generation, out var key, out var version))
             {
-                copies.Add(new Copy(objectKey, generation, key, version));
+                yield return new ListedCopy(objectKey, generation, key, version);
             }
         }
-
-        return copies;
     }
 
-    // Each listed key once, with the latest version it was listed with.
-    private static async Task<Dictionary<string, string?>> ListFilesAsync(
-        IBackupFileSource files, CancellationToken cancellationToken)
+    // A version that doesn't fit the rules would name the copy for the wrong layout: it would never be found again, and
+    // older copies would be judged by it.
+    private static void CheckVersion(BackupFileRules rules, string key, string? version)
     {
-        var listed = new Dictionary<string, string?>(StringComparer.Ordinal);
-        await foreach (var file in files.ListAsync(cancellationToken))
+        if (rules.Versioned ? !BackupFileKey.IsVersion(version) : version is not null)
         {
-            if (!listed.TryGetValue(file.Key, out var version) || string.CompareOrdinal(version, file.Version) < 0)
-            {
-                listed[file.Key] = file.Version;
-            }
+            throw new InvalidOperationException(
+                $"The file source's rules and the version it gave for '{key}' don't agree on whether it has versions.");
         }
-
-        return listed;
     }
 
     // Disposes the content. The copy is named by the version of the bytes in it, which may be newer than the one listed.
@@ -142,32 +163,37 @@ public sealed partial class BackupFileCopier(
         IBackupDestination destination, string prefix, int generation, string passphrase, string key, BackupFileContent content,
         CancellationToken cancellationToken)
     {
-        await using var temp = tempFiles.Create();
-        var file = new BackupFile(key, content.Version);
-        await using (var bytes = content.Content)
+        FileStream? temp = null;
+        try
         {
-            // A wrong version would put the copy in the wrong layout, where older copies are judged by it.
-            if (file.Version is null == source!.Rules.Versioned)
+            var file = new BackupFile(key, content.Version);
+            await using (var bytes = content.Content)
             {
-                throw new InvalidOperationException(
-                    $"The file source's rules and the version it gave for '{key}' don't agree on whether it has versions.");
+                CheckVersion(source!.Rules, key, file.Version);
+                temp = tempFiles.Create();
+                await using var encryptor = cipher.OpenEncryptor(temp, passphrase);
+                await BackupFileEnvelope.WriteAsync(encryptor, file, content.ContentType, bytes, cancellationToken);
             }
 
-            await using var encryptor = cipher.OpenEncryptor(temp, passphrase);
-            await BackupFileEnvelope.WriteAsync(encryptor, file, content.ContentType, bytes, cancellationToken);
+            var size = temp.Length;
+            temp.Position = 0;
+            await destination.PutAsync(BackupObjectNames.File(prefix, generation, file), temp, cancellationToken);
+            return size;
         }
-
-        var size = temp.Length;
-        temp.Position = 0;
-        await destination.PutAsync(BackupObjectNames.File(prefix, generation, file), temp, cancellationToken);
-        return size;
+        finally
+        {
+            if (temp is not null)
+            {
+                await temp.DisposeAsync();
+            }
+        }
     }
 
     // Returns how many went.
-    private async Task<int> DeleteAsync(IBackupDestination destination, IEnumerable<Copy> copies, CancellationToken cancellationToken)
+    private async Task<int> DeleteAsync(IBackupDestination destination, IEnumerable<string> objectKeys, CancellationToken cancellationToken)
     {
         var removed = 0;
-        foreach (var objectKey in copies.Select(copy => copy.ObjectKey))
+        foreach (var objectKey in objectKeys)
         {
             cancellationToken.ThrowIfCancellationRequested();
             try
@@ -187,6 +213,4 @@ public sealed partial class BackupFileCopier(
 
     [LoggerMessage(Level = LogLevel.Warning, Message = "Could not delete the file copy {ObjectKey}, the next run tries again: {Reason}")]
     private partial void LogDeleteFailed(string objectKey, string reason);
-
-    private sealed record Copy(string ObjectKey, int Generation, string Key, string? Version);
 }

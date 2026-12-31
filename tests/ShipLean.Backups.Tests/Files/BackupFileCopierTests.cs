@@ -450,6 +450,109 @@ public class BackupFileCopierTests
         (await KeysAsync()).ShouldBe([Name(1, "a", 2)]);
     }
 
+    [TestCase(false, false)]
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public async Task Copy_WhenNothingIsDeleted_ShouldListOnlyWhatCounts(bool versioned, bool keepOld)
+    {
+        var files = new InMemoryBackupFiles(Rules(versioned, keepOld));
+        await PutAsync(files, "a", "alpha");
+        await CopyAsync(files, 1);
+        _destination.Forget();
+
+        await CopyAsync(files, 1);
+
+        var layout = $"{Prefix}{(versioned ? "versioned" : "attachments")}/";
+        _destination.Listed.ShouldBe([keepOld ? layout : $"{layout}g1/"]);
+    }
+
+    [TestCase(false, false)]
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public async Task Copy_WhenAKeyIsDeleted_ShouldListTheOtherGenerationsAndLayoutToo(bool versioned, bool keepOld)
+    {
+        var files = new InMemoryBackupFiles(Rules(versioned, keepOld));
+        files.Delete("a");
+
+        await CopyAsync(files, 1);
+
+        var layout = $"{Prefix}{(versioned ? "versioned" : "attachments")}/";
+        var other = $"{Prefix}{(versioned ? "attachments" : "versioned")}/";
+        _destination.Listed.ShouldBe(keepOld ? [layout, other] : [$"{layout}g1/", layout, other]);
+    }
+
+    // Generation 1 is not to be taken for the start of generation 10.
+    [Test]
+    public async Task Copy_WhenOnlyAGenerationWithALongerNumberHoldsTheFile_ShouldCopyIt()
+    {
+        var files = new InMemoryBackupFiles(Plain);
+        await PutAsync(files, "a", "alpha");
+        await CopyAsync(files, 10);
+
+        var result = await CopyAsync(files, 1);
+
+        result.Copied.ShouldBe(1);
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Copy_WhenANewFileIsListedTwice_ShouldCopyItOnce(bool versioned)
+    {
+        var files = new InMemoryBackupFiles(versioned ? Versioned : Plain);
+        await PutAsync(files, "a", "one");
+        await PutAsync(files, "a", "two");
+        var version = versioned ? Version(2) : null;
+        var older = versioned ? Version(1) : null;
+        var listing = new ScriptedFiles(files) { Listed = [new("a", version), new("a", older)] };
+
+        var result = await CopyAsync(listing, 1);
+
+        result.Copied.ShouldBe(1);
+        (await KeysAsync()).ShouldBe([Name(1, "a", versioned ? 2 : 0)]);
+    }
+
+    // An invalid version counts as not fitting too, and nothing is read from the file.
+    [TestCase(false, "1")]
+    [TestCase(true, null)]
+    [TestCase(true, "not-a-version")]
+    public async Task Copy_WhenTheListedVersionDoesNotFitTheRules_ShouldThrowWithoutOpeningTheFile(bool versioned, string? listed)
+    {
+        var files = new InMemoryBackupFiles(versioned ? Versioned : Plain);
+        await PutAsync(files, "a", "alpha");
+        var opened = 0;
+        var listing = new ScriptedFiles(files)
+        {
+            Listed = [new("a", listed)],
+            BeforeOpen = _ =>
+            {
+                opened++;
+                return Task.CompletedTask;
+            },
+        };
+
+        await Should.ThrowAsync<InvalidOperationException>(() => CopyAsync(listing, 1));
+
+        opened.ShouldBe(0);
+        _destination.Writes.ShouldBeEmpty();
+    }
+
+    [Test]
+    public async Task Copy_WhenTheTemporaryFileCannotBeCreated_ShouldStillDisposeTheContent()
+    {
+        var files = new InMemoryBackupFiles(Plain);
+        await PutAsync(files, "a", "alpha");
+        using var content = new MemoryStream([1]);
+        var listing = new ScriptedFiles(files) { Opened = new BackupFileContent(content, "text/plain") };
+        _folder = Path.Combine(_folder, "missing");
+
+        await Should.ThrowAsync<DirectoryNotFoundException>(() => CopyAsync(listing, 1));
+        _folder = Path.GetDirectoryName(_folder)!;
+
+        content.CanRead.ShouldBeFalse();
+    }
+
     [Test]
     public async Task Copy_WhenAFileIsUnreadable_ShouldFailOrCount(
         [Values] UnreadableFileRule rule)
@@ -477,17 +580,20 @@ public class BackupFileCopierTests
         (await KeysAsync()).ShouldContain(Name(1, "a", 1));
     }
 
-    [TestCase(false)]
-    [TestCase(true)]
-    public async Task Copy_WhenTheVersionGivenDoesNotFitTheRules_ShouldThrowAndDeleteNothing(bool versioned)
+    // The listed version fits; the one that comes with the bytes does not.
+    [TestCase(false, "1")]
+    [TestCase(true, null)]
+    public async Task Copy_WhenTheOpenedVersionDoesNotFitTheRules_ShouldThrowAndWriteNothing(bool versioned, string? opened)
     {
-        var files = new InMemoryBackupFiles(versioned ? Plain : Versioned);
+        var files = new InMemoryBackupFiles(versioned ? Versioned : Plain);
         await PutAsync(files, "a", "alpha");
-        var listing = new ScriptedRules(files, versioned ? Versioned : Plain);
+        using var content = new MemoryStream([1]);
+        var listing = new ScriptedFiles(files) { Opened = new BackupFileContent(content, "text/plain", opened) };
 
         await Should.ThrowAsync<InvalidOperationException>(() => CopyAsync(listing, 1));
 
         _destination.Writes.ShouldBeEmpty();
+        content.CanRead.ShouldBeFalse();
     }
 
     [Test]
@@ -576,6 +682,9 @@ public class BackupFileCopierTests
         removed.ShouldBe(1);
         (await KeysAsync()).ShouldBe([Name(1, "a")]);
     }
+
+    private static BackupFileRules Rules(bool versioned, bool keepOld) => new(
+        FileCopyMode.OneObjectPerFile, versioned, keepOld ? NewPassphraseRule.KeepOldCopies : NewPassphraseRule.CopyAgain);
 
     private static string Version(int number) => number.ToString("D19", System.Globalization.CultureInfo.InvariantCulture);
 

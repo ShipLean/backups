@@ -11,6 +11,9 @@ internal sealed class ScriptedFiles(InMemoryBackupFiles inner) : IBackupFileSour
     // When set, listed in place of what the files hold.
     public IReadOnlyList<BackupFile>? Listed { get; set; }
 
+    // When set, what every open gives.
+    public BackupFileContent? Opened { get; set; }
+
     // Runs once, after whichever of the two listings the copier reads first.
     public Func<Task> BetweenListings { get; set; } = () => Task.CompletedTask;
 
@@ -51,7 +54,7 @@ internal sealed class ScriptedFiles(InMemoryBackupFiles inner) : IBackupFileSour
     public async Task<BackupFileContent?> OpenAsync(string key, CancellationToken cancellationToken)
     {
         await BeforeOpen(key);
-        return await inner.OpenAsync(key, cancellationToken);
+        return Opened ?? await inner.OpenAsync(key, cancellationToken);
     }
 
     private async Task ListingReadAsync()
