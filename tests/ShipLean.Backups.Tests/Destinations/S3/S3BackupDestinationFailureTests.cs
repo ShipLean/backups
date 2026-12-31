@@ -48,7 +48,11 @@ public class S3BackupDestinationFailureTests
 
             return Multipart(request, abort, Server.Stall());
         });
-        await using var destination = Destination(server);
+        // A client that gives up on the stalled abort by itself, with a TimeoutException, before the tidy-up limit does.
+        var settings = S3ClientSettings.From(server.Config);
+        settings.Config.Timeout = TimeSpan.FromSeconds(2);
+        settings.Config.MaxErrorRetry = 0;
+        await using var destination = new S3BackupDestination(server.Config, settings, Options, PartSize);
         var watch = Stopwatch.StartNew();
 
         await Should.ThrowAsync<OperationCanceledException>(
