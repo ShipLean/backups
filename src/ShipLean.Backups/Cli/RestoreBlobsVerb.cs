@@ -20,6 +20,7 @@ internal sealed class RestoreBlobsVerb(
     private int _skipped;
     private int _failed;
     private bool _heldBack;
+    private string _folder = ".";
 
     private string DiskAdvice => $"If a disk is full, free space, or set {options.SettingsPrefix}TEMP to a folder with room.";
 
@@ -62,7 +63,7 @@ internal sealed class RestoreBlobsVerb(
         var files = objects.Where(path => !RestoreCopy.IsDatabase(names, path)).ToList();
         if (files.Count < objects.Count)
         {
-            await output.WriteLineAsync($"Left {objects.Count - files.Count} database backups alone: decrypt-backup gives a database back.");
+            await output.WriteLineAsync($"Database backups left alone: {objects.Count - files.Count}. decrypt-backup gives a database back.");
         }
 
         if (files.Count == 0)
@@ -71,6 +72,7 @@ internal sealed class RestoreBlobsVerb(
             return 2;
         }
 
+        _folder = folder;
         var undecrypted = 0;
         var diskFailed = false;
         foreach (var copy in RestoreCopy.NewestFirst(files))
@@ -107,14 +109,14 @@ internal sealed class RestoreBlobsVerb(
     {
         if (undecrypted > 0)
         {
-            await error.WriteLineAsync($"{undecrypted} files could not be decrypted: they need another passphrase, or they are damaged.");
-            await error.WriteLineAsync("- Files of another generation (g1, g2, ...): run the same command again with that generation's passphrase. They fail in every other run.");
+            await error.WriteLineAsync($"Files that could not be decrypted: {undecrypted}. They need another passphrase, or they are damaged.");
+            await error.WriteLineAsync("- Files of another generation (g1, g2, ...): run the same command again with that generation's passphrase. Files of the other generations fail in each run; that is expected.");
             await error.WriteLineAsync("- A damaged file: download it again and run the same command again, before you restore a folder of an older generation.");
         }
 
         if (_failed > undecrypted)
         {
-            await error.WriteLineAsync("Fix the errors above, then run the same command again.");
+            await error.WriteLineAsync("Fix the errors above, then run the same command again. Take out of the folder what isn't one of the app's files.");
         }
 
         if (diskFailed)
@@ -220,7 +222,7 @@ internal sealed class RestoreBlobsVerb(
             if (!mine && _unrestored.TryGetValue(key, out var newer))
             {
                 _heldBack = true;
-                await error.WriteLineAsync($"{path}: not restored, because the newer copy {newer} failed.");
+                await error.WriteLineAsync($"{path}: not restored, because the newer copy {Path.GetRelativePath(_folder, newer)} failed.");
                 return;
             }
 

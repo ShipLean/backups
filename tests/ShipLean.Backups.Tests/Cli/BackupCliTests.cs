@@ -207,7 +207,7 @@ public class BackupCliTests
         (await _store.ExistsAsync("attachments/good", CancellationToken.None)).ShouldBeTrue();
         (await _store.ExistsAsync("attachments/bad", CancellationToken.None)).ShouldBeFalse();
         run.Error.ShouldContain("bad.slbk");
-        run.Error.ShouldContain("1 files could not be decrypted: they need another passphrase, or they are damaged.");
+        run.Error.ShouldContain("Files that could not be decrypted: 1. They need another passphrase, or they are damaged.");
         (run.Output + run.Error).ShouldNotContain(Passphrase);
     }
 
@@ -487,7 +487,7 @@ public class BackupCliTests
         var second = await RunAsync(args);
 
         first.Exit.ShouldBe(1);
-        first.Error.ShouldContain($"attachments/one.slbk: not restored, because the newer copy {newest} failed.");
+        first.Error.ShouldContain($"attachments/one.slbk: not restored, because the newer copy {newer}/attachments/one.slbk failed.");
         first.Error.ShouldContain("A damaged file: download it again and run the same command again");
         first.Error.ShouldNotContain("--overwrite");
         first.Output.ShouldContain("Restored 0, skipped 0 (already in the store; not checked for being older), failed 1.");
@@ -654,7 +654,7 @@ public class BackupCliTests
         var run = await RunAsync(["restore-blobs", "--in", Path.Combine(_dir, "in")]);
 
         run.Exit.ShouldBe(0, run.Error);
-        run.Output.ShouldContain("Left 1 database backups alone");
+        run.Output.ShouldContain("Database backups left alone: 1.");
         run.Output.ShouldContain("Restored 1, skipped 0");
     }
 
@@ -662,6 +662,7 @@ public class BackupCliTests
     [TestCase("in/database/shiplean-20260301T120000Z-0123abcd-g1.tar.slbk")]
     [TestCase("in/database/other-20260301T120000Z-0123abcd-g1.dump.slbk")]
     [TestCase("in/attachments/g1/shiplean-20260301T120000Z-0123abcd-g1.dump.slbk")]
+    [TestCase("in/attachments/g1/database/shiplean-20260301T120000Z-0123abcd-g1.dump.slbk")]
     public async Task RestoreBlobs_WhenAnotherObjectDoesNotDecrypt_ShouldFail(string path)
     {
         await CopyAsync("attachments/g1", "attachments/one", "new", Passphrase);
