@@ -23,6 +23,12 @@ public sealed class AppFiles : IBackupFileSource
         foreach (var path in Directory.EnumerateFiles(Root, "*", SearchOption.AllDirectories))
         {
             cancellationToken.ThrowIfCancellationRequested();
+            // A file that is still being written, or that a killed write left behind.
+            if (path.EndsWith(".tmp", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
             yield return new BackupFile(Path.GetRelativePath(Root, path).Replace(Path.DirectorySeparatorChar, '/'));
         }
     }
@@ -43,7 +49,8 @@ public sealed class AppFiles : IBackupFileSource
 
 What the package expects of it:
 
-- A key is a relative path with `/`, with no empty, `.` or `..` part, no backslash and no `.tmp` ending.
+- A key is a relative path with `/`, with no empty, `.` or `..` part, no backslash and no `.tmp` ending. A listed key that ends in `.tmp` fails the run.
+- Don't list half-written files. Write a file under a name that `ListAsync` leaves out, such as one ending in `.tmp`, and rename it when it is whole.
 - `ListDeletedAsync` names keys whose copies must go. A key that only disappears from `ListAsync` keeps its copy. Keep naming a deleted key on every run, because a delete that failed is tried again only if the key is named again. Without versions, never use a deleted key again.
 - `OpenAsync` is called while `ListAsync` is still being read, and files are uploaded in between. Give the two a database connection each, and hold no lock or transaction across them.
 - With `InRunArchive`, a key or content type can't hold a line feed. A file that changes size while it goes into the archive is cut at the length it had at first; one that gets shorter fails the run.
@@ -57,12 +64,16 @@ The `ShipLean.Backups.Testing` package has `BackupFileSourceContract`, a set of 
 | Choice | Options | Pick the second when |
 |---|---|---|
 | `mode` (no default) | `OneObjectPerFile`: each file is its own object, copied once. `InRunArchive`: every run puts the database and all the files in one `.tar` object. | The files are few and small, and you want each backup to stand alone, with the files as they were then. Every run uploads all of them again. |
-| `versioned` | `false`: a key is copied once. `true`: each file carries a version, 1 to 32 letters and digits that sort oldest first, and a new version is copied again. Then the older copy goes. | A file under the same key can be replaced. Without versions the backup keeps the first copy. |
+| `versioned` | `false`: a key is copied once. `true`: each file carries a version, and a new version is copied again. Then the older copy goes. | A file under the same key can be replaced. Without versions the backup keeps the first copy. |
 | `newPassphrase` | `CopyAgain`: after a passphrase change every file is copied again under the new one. `KeepOldCopies`: a file that has a copy under an older passphrase isn't copied again. | Copying everything again costs too much. The person restoring then needs every old passphrase that is still in use. |
 | `removeUnusedGenerations` | `false`: copies made under old passphrases stay. `true`: after a successful run, they are removed once no kept backup uses that passphrase. Needs `CopyAgain`. | You use `CopyAgain` and don't want the old copies to stay. Nothing is removed while a run had files it couldn't read. |
 | `unreadable` | `FailRun`: a listed file that can't be opened fails the run. `CountAndContinue`: the run counts it as missing and goes on. | Some listed files are gone for good and that mustn't stop backups. |
 
 `InRunArchive` uses only `unreadable`. The other choices have no effect there.
+
+## Versions
+
+A version is 1 to 32 letters and digits that sort oldest first. **A key must never get a version it had before,** not even after a delete or a restored database, because the copy already there would be taken for the new one. Take the version from the time of the save, such as a `saved_at` column written as `yyyyMMddHHmmssfffffff` in UTC. A counter in the database doesn't do.
 
 ## What a restore gives back when files change
 

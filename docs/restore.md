@@ -14,6 +14,7 @@ This guide gets you from a backup to a running app on a new server.
 | The app's image, at the version that made the backup or newer | You can't decrypt with the app's commands. [The file format](backup-file-format.md) is public, so someone can still write a reader. |
 | `pg_restore` at least as new as the `pg_dump` that made the backup (Postgres only) | `pg_restore` refuses the file. |
 | The app's environment variables and compose file | They aren't in the backup. Set the app up again by hand. |
+| A new, empty place for later backups: a prefix, bucket or folder | Later backups can silently leave files out (step 9). |
 
 Files that were never in the backup are lost with the server: logs, anything left out by the app's settings, and files that the app keeps in S3 (turn on versioning for that bucket).
 
@@ -36,6 +37,8 @@ mkdir -p backup && cp -a /mnt/share/backups/. backup/
 ```
 
 The files in a folder destination are readable only by the user the app runs as, so you may need `sudo` or that user to copy them.
+
+If a downloaded file turns out to be damaged, delete it before you run `aws s3 sync` again, which can skip a damaged file of the same size, or fetch that one file with `aws s3 cp`.
 
 You should now have `backup/database/`, and `backup/attachments/` or `backup/versioned/` if files were copied one by one. If `database/` is missing, you are looking at the wrong prefix or folder, or there is no backup.
 
@@ -84,9 +87,9 @@ createdb myapp
 pg_restore --no-owner --no-privileges --exit-on-error -d myapp restore/database.dump
 ```
 
-The dump has no owners or grants, so everything belongs to the user you restore as. Restore as the user the app connects with. Tables whose rows the app leaves out of backups come back empty. Point the app at this database directly, or through PgBouncer in session mode: a lock behind a transaction pooler doesn't hold.
+The dump has no owners or grants, so everything belongs to the user you restore as. Restore as the user the app connects with. Tables whose rows the app leaves out of backups come back empty. Point the app at this database directly. PgBouncer refuses the backup lock's connection unless it runs in session mode with `options` in `ignore_startup_parameters`, and behind a transaction pooler the lock doesn't hold.
 
-**SQLite.** Move the old database, with its `-wal` and `-shm` files if there are any, out of the way. Then put the copy in its place, with the owner the app needs:
+**SQLite.** With the app stopped, move the old database and its `-wal` and `-shm` files out of the way. An old `-wal` file left beside the restored database is replayed into it without an error. Then put the copy in place, with the owner the app needs:
 
 ```sh
 mkdir -p /data/old && mv /data/app.db* /data/old/
@@ -96,22 +99,43 @@ sqlite3 /data/app.db "PRAGMA integrity_check"
 
 The last command prints `ok`. On a new server there is nothing to move, so skip the first line. Rows that pointed at rows left out of backups point at nothing now.
 
-## 6. Restore the files
+## 6. Switch the backup schedule off
 
-`restore-blobs` puts files into the app's file store, which it finds from the same settings as the app. It skips files that are in the store already. Run it as the user the app runs as (`--user`), so that the app can read what it writes.
+Do this before the app starts. Otherwise it makes up a missed backup within seconds, into the old place. In the restored database, with your app's table and column:
+
+```sh
+psql -d myapp -c "UPDATE backup_settings SET enabled = false"
+```
+
+For SQLite:
+
+```sh
+sqlite3 /data/app.db "UPDATE backup_settings SET enabled = 0"
+```
+
+## 7. Restore the files
+
+`restore-blobs` puts files into the app's file store, which it finds from the same settings as the app. It skips files that are in the store already. Run it as the user the app runs as, so that the app can read what it writes. The commands below use `1654:1654`, the `app` user of the .NET images; put your app's user and group there. That user must be able to read `backup/` and write the files folder.
 
 The files you get back are the newest copy of each, not the files as they were when the database was backed up.
 
 **Files copied one by one.** Run it on the whole downloaded folder. Here `MYAPP_FILES_ROOT` stands for your store's settings:
 
 ```sh
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -v /data/files:/data/files \
+docker run --rm --user 1654:1654 -v "$PWD:/work" -v /data/files:/data/files \
   -e MYAPP_BACKUP_PASSPHRASE -e MYAPP_FILES_ROOT=/data/files myapp restore-blobs --in /work/backup
 ```
 
-It leaves the database dumps in the folder alone. It ends with a line such as `Restored 120, skipped 0 (already in the store; not checked for being older), failed 0.` and exit code 0.
+It leaves what the backup runs stored under `database/` alone. It ends with lines such as these, and exit code 0:
 
-If the passphrase changed at some point, the folder holds copies from several generations. Run the same command once for each passphrase, in any order: set `MYAPP_BACKUP_PASSPHRASE` again and repeat. Files of the other generations are counted as failed in every run, so **no run exits with 0**. That is expected. You are done when every generation has had its run and the only failures left are files of other generations. In a run, a message that names a file with that run's own `g` number is a real failure. An older copy of a file is not restored while its newer copy in the folder fails, so it can appear as `not restored, because the newer copy ... failed` until you have run that newer generation's passphrase. If the newer copy is damaged and you can't download a good one, take it out of the folder and run that older copy's generation again.
+```
+Database backups left alone: 14. decrypt-backup gives a database back.
+Restored 120, skipped 0 (already in the store; not checked for being older), failed 0.
+```
+
+If the newest run under `database/` is an archive, the command opens it. An archive that holds only the database and folders is fine. If it holds files, the command exits with 1 and tells you to give that archive as `--in`, as below.
+
+If the passphrase changed at some point, the folder holds copies from several generations. Run the same command once for each passphrase, in any order: set `MYAPP_BACKUP_PASSPHRASE` again and repeat. Files of the other generations are counted as failed in every run, so **no run exits with 0**. That is expected. You are done when every generation has had its run and the only failures left are files of other generations. In a run, a message that names a file with that run's own `g` number is a real failure. An archive under `database/` from another generation can show up among the failures too. An older copy of a file is not restored while its newer copy in the folder fails, so it can appear as `not restored, because the newer copy ... failed` until you have run that newer generation's passphrase. If the newer copy is damaged and you can't download a good one, take it out of the folder and run that older copy's generation again.
 
 After any other failure, fix what is printed and run the same command again. Don't add or remove `--overwrite` between runs: without it, a file that an earlier `--overwrite` run didn't get to replace is skipped and stays old. `--overwrite` is for replacing files that are in the store on purpose, newer ones included.
 
@@ -120,22 +144,31 @@ A damaged file: download it again and run the command again.
 **Files in the archive.** Give `restore-blobs` the archive itself, still encrypted:
 
 ```sh
-docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" -v /data/files:/data/files \
+docker run --rm --user 1654:1654 -v "$PWD:/work" -v /data/files:/data/files \
   -e MYAPP_BACKUP_PASSPHRASE -e MYAPP_FILES_ROOT=/data/files myapp \
   restore-blobs --in /work/backup/database/myapp-20260105T020000Z-1a2b3c4d-g2.tar.slbk
 ```
 
-It restores the files only. The database and folders come from step 4.
+It restores the files only. The database and folders come from steps 4 and 5.
 
-## 7. Start the app and check
+## 8. Start the app and check
 
-Start the app with the same settings as before. Sign in and open a few records that have files. Check the backup settings page: if the app can't read its saved passphrase or secret key, because the key that encrypted them is gone, enter them again.
+Start the app with the same settings as before. Sign in and open a few records that have files. Check the backup settings page: the schedule is off, and if the app can't read its saved passphrase or secret key, because the key that encrypted them is gone, enter them again.
 
-The run that made your backup was still going when the database was copied, so the history shows it as running. The app marks it abandoned once it has started.
+The run that made your backup was still going when the database was copied, so the history shows it as running. The app marks it abandoned after it has started.
 
-**If you restored a database from before the last passphrase change,** the app's generation number has gone back, and the destination already holds file copies under higher numbers. Before you set a new passphrase, make sure the app gives it a `g` number higher than any in the destination, or point the app at a new, empty prefix or folder. Otherwise the app takes the old copies for copies under the new passphrase and doesn't copy those files again.
+## 9. Move backups to a new place
 
-Run **Back up now**. Then delete the `restore/` folder, which holds your data unencrypted.
+Do this after every restore, also of the newest backup: file versions and passphrase generations that the old place already holds would be used again, and the new files would be skipped without an error.
+
+1. In the backup settings, set a new, empty prefix, bucket or folder. If the S3 key's policy is limited to a prefix, allow the new one first.
+2. Switch the schedule on, save and run **Back up now**.
+3. Wait until the new place has a complete backup: the run succeeded, and the backup is there. Don't go by the health line, which can say all is well because of a backup in the old place.
+4. Then delete the old place by hand. The app no longer prunes it, and it still holds deleted files and the backup you restored from.
+
+A restored older database can list files that were deleted since it was backed up. If the app treats an unreadable file as a failure, the run fails and names the first such file: `File '<key>' is listed but can't be read.` In the app, delete the record that refers to it, or add the file again, and run **Back up now** again. Repeat until the run succeeds.
+
+Last, delete the `restore/` folder, which holds your data unencrypted.
 
 ```sh
 unset MYAPP_BACKUP_PASSPHRASE

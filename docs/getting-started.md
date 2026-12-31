@@ -45,7 +45,7 @@ The package reads three settings from your app's configuration, such as environm
 
 | Setting | What it does |
 |---|---|
-| `MYAPP_BACKUP_TEMP` | Folder for temporary files. The default is the system temporary folder. Each run writes its encrypted backup there before the upload. On SQLite the plain database copy goes there too: you need room for the database's size, or twice that when you leave out rows. |
+| `MYAPP_BACKUP_TEMP` | Folder for temporary files. The default is the system temporary folder. Each run writes its encrypted backup there before the upload. On SQLite the plain database copy is there at the same time, so allow about twice the database's size, or three times when you leave out rows. With `AddFolder` or `InRunArchive`, a plain copy of the database is written there on Postgres too, and the folders and archived files add to the size of the backup. |
 | `MYAPP_BACKUP_PG_DUMP` | Path of `pg_dump`. The default is the `pg_dump` on `PATH`. |
 | `MYAPP_BACKUP_PASSPHRASE` | Read by the restore commands only. Without it they read one line from standard input. |
 
@@ -74,8 +74,8 @@ await builder.Build().RunAsync();
 
 The connection string:
 
-- Must go straight to Postgres or through PgBouncer in session mode. The package holds a lock on a session of its own, so that only one backup runs across all instances. In transaction mode PgBouncer refuses the connection by default, so every start fails. If it is set to ignore the `options` parameter, two backups can run at once.
-- `pg_dump` gets `Host`, `Port`, `Database`, `Username`, `Password`, `SSL Mode`, `Root Certificate`, `SSL Certificate`, `SSL Key` and `Gss Encryption Mode` from it. Pool and timeout settings are ignored. Any other setting that isn't at its default fails the backup, and so do several hosts.
+- Should go straight to Postgres. The package holds a lock on a session of its own, so that only one backup runs across all instances, and it sets `idle_session_timeout` as a startup option. PgBouncer refuses that option by default, in every mode, so every start fails. It works through PgBouncer only in session mode with `options` in `ignore_startup_parameters`. In transaction mode with that setting, two backups can run at once.
+- `pg_dump` gets `Host`, `Port`, `Database`, `Username`, `Password`, `SSL Mode`, `Root Certificate`, `SSL Certificate`, `SSL Key` and `Gss Encryption Mode` from it. Pool and timeout settings, `Search Path`, `Application Name`, `Timezone`, `Include Error Detail` and `No Reset On Close` are ignored. Any other setting that isn't at its default fails the backup, and so do several hosts.
 - Must name a host when you leave out rows.
 
 Don't let a backup run during a migration. A table that is truncated or rewritten just as the backup starts can come out empty in a dump that succeeds. Plain `pg_dump` can do this too.
@@ -163,6 +163,7 @@ public sealed class BackupSettings : IBackupConfigReader
 
 - Store the passphrase and the S3 secret key encrypted.
 - Add 1 to `PassphraseGeneration` every time the passphrase changes, starting at 1. Each backup's name carries the number, and that is how a person restoring knows which passphrase opens it.
+- Keep `Enabled` in a database column that one SQL statement can change. After a restore, the person restoring switches the schedule off there before the app starts. Name the table and column in your [restore guide](restore.md#6-switch-the-backup-schedule-off).
 - Set `UpdatedAt` on every save. The schedule counts from it, and saving again is how a person accepts an empty backup folder ([destinations.md](destinations.md#folders)).
 - `Cron` has five fields, is in UTC and must leave at least an hour between runs.
 - `KeepCount` is how many backups to keep, 1 to 365. A run whose database was uploaded counts even if copying the files then failed. The newest complete backup is always kept on top of that.

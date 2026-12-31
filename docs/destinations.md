@@ -102,6 +102,6 @@ The package also checks for a missing drive before a run, after the upload and b
 About the share and the files on it:
 
 - Symbolic links below the folder are refused, subfolders included. Only the app should be able to write there, on the share's side too: a link swapped in during a write is followed.
-- A file key can't end in `.partial`.
-- On a share that ignores case, keys that differ only in case collide. Each lookup there reads the folder, which takes about 1 second with 500 files.
+- A file ending in `.partial` is a write that isn't finished. The package removes one that was left behind after a day.
+- On a share that ignores case, keys that differ only in case collide. Each lookup there reads the folder, which takes about 2 ms in a folder of 500 files.
 - Each file is written beside its name, flushed to disk and renamed, so it is whole or not there. The folder entry isn't flushed, so a power cut right after a run can still lose the newest names.

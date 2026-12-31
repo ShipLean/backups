@@ -62,6 +62,8 @@ CREATE UNIQUE INDEX backup_runs_occurrence ON backup_runs (scheduled_for) WHERE 
 
 The three unique indexes are what make the store safe with several instances: one running row, one queued row and one row per scheduled time.
 
+`trigger_kind` holds the name of the `BackupTriggerKind` value (`Scheduled`, `Manual`) and `state` that of the `BackupRunState` value (`Queued`, `Running`, `Succeeded`, `Failed`, `Skipped`). The indexes and statements on this page depend on those names.
+
 `files_missing` can be left out if all your file sources use `FailRun`; read it back as 0.
 
 ## What each method must do
