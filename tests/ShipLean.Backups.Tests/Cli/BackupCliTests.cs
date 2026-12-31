@@ -511,7 +511,7 @@ public class BackupCliTests
         await AssertBlobAsync("attachments/one", "text/plain", "old");
     }
 
-    [TestCase(false, "(already in the store, not compared), failed 1.")]
+    [TestCase(false, "Restored 0, skipped 1 (already in the store, not compared), failed 1.")]
     [TestCase(true, "Restored 0, skipped 0")]
     public async Task RestoreBlobs_WhenTheStoreHasTheKeyAndTheNewestCopyIsCut_ShouldKeepTheStoresFile(bool overwrite, string summary)
     {
