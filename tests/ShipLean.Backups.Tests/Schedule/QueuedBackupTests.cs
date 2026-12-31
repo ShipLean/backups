@@ -163,17 +163,16 @@ public class QueuedBackupTests : BackupScheduleFixture
         Log.Lines.ShouldNotContain(line => line.Message.Contains("secret-in-a-message") || line.Exception != null);
     }
 
-    [Test]
-    public async Task Poller_WhenTheStoreThrows_ShouldWaitAndTryAgain()
+    [TestCase(nameof(IQueuedBackupRunStore.NextQueuedAsync))]
+    [TestCase(nameof(IQueuedBackupRunStore.TryStartQueuedAsync))]
+    public async Task Poller_WhenTheStoreThrows_ShouldWaitAndTryAgain(string method)
     {
         await RequestAsync(NewInstance().Web);
-        Store.ThrowOn(nameof(IQueuedBackupRunStore.NextQueuedAsync), new InvalidOperationException("The store is away."));
+        Store.ThrowOn(method, new InvalidOperationException("The store is away."));
         var worker = await PollingAsync();
-        // The sleep started before the look, and the one that replaces it after the failure.
-        await worker.Clock.NextSleepAsync();
         (await worker.Clock.NextSleepAsync()).ShouldBe(QueuedBackupPoller.PollInterval);
         Probe.StartCount.ShouldBe(0);
-        Store.Recover(nameof(IQueuedBackupRunStore.NextQueuedAsync));
+        Store.Recover(method);
 
         Time.Advance(QueuedBackupPoller.PollInterval);
 

@@ -63,8 +63,6 @@ public sealed class QueuedBackupPoller(
             catch (Exception failed)
             {
                 Report("Could not start a queued backup; it tries again", failed);
-                // A look that took longer than the interval to fail still waits before the next one.
-                wait = Task.Delay(PollInterval, clock, stopping);
             }
             try
             {

@@ -210,8 +210,7 @@ public class BackupScheduleServiceTests : BackupScheduleFixture
         Time.Advance(TimeSpan.FromHours(1));
         (await instance.Clock.NextSleepAsync()).ShouldBe(BackupScheduleService.PollInterval);
         Probe.StartCount.ShouldBe(0);
-        // The coordinator took the lock for the start that failed, and a real one gives it back.
-        Lock.Lose();
+        (await LockIsFreeAsync()).ShouldBeTrue();
         Store.Recover(method);
 
         Time.Advance(BackupScheduleService.PollInterval);

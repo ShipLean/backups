@@ -24,6 +24,27 @@ public sealed class TestCoordinator(InMemoryBackupLock gate, InMemoryBackupRunSt
         {
             return new BackupBeginResult(null, null, BackupRefusal.Busy);
         }
+        try
+        {
+            var (run, refusal) = await AddAsync(request, snapshot, running, cancellationToken);
+            if (refusal is null)
+            {
+                return new BackupBeginResult(run, lease, null);
+            }
+            await lease.DisposeAsync();
+            return new BackupBeginResult(null, null, refusal);
+        }
+        catch
+        {
+            // Errors of the store come out as exceptions, after the lease is freed.
+            await lease.DisposeAsync();
+            throw;
+        }
+    }
+
+    private async Task<(BackupRun Run, BackupRefusal? Refusal)> AddAsync(
+        BackupBeginRequest request, BackupConfig snapshot, IReadOnlyList<Guid> running, CancellationToken cancellationToken)
+    {
         var now = clock.GetUtcNow();
         await store.CloseAbandonedAsync(running, "abandoned", now, cancellationToken);
         var run = (request.Queued ?? BackupRuns.Running(now, request.RequestedBy)) with
@@ -31,20 +52,10 @@ public sealed class TestCoordinator(InMemoryBackupLock gate, InMemoryBackupRunSt
             Trigger = request.Trigger, State = BackupRunState.Running, ScheduledFor = request.ScheduledFor, StartedAt = now,
             PassphraseGeneration = snapshot.PassphraseGeneration, DestinationId = BackupDestinationId.Of(snapshot.Destination),
         };
-        BackupRefusal? refusal;
         if (request.Queued is null)
         {
-            refusal = await store.TryAddRunningAsync(run, cancellationToken);
+            return (run, await store.TryAddRunningAsync(run, cancellationToken));
         }
-        else
-        {
-            refusal = await store.TryStartQueuedAsync(run, cancellationToken) ? null : BackupRefusal.Busy;
-        }
-        if (refusal is null)
-        {
-            return new BackupBeginResult(run, lease, null);
-        }
-        await lease.DisposeAsync();
-        return new BackupBeginResult(null, null, refusal);
+        return (run, await store.TryStartQueuedAsync(run, cancellationToken) ? null : BackupRefusal.Busy);
     }
 }
