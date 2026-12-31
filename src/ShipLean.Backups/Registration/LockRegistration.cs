@@ -1,19 +1,23 @@
+using Microsoft.Extensions.DependencyInjection;
+using ShipLean.Backups.Locking;
+
 namespace ShipLean.Backups.Registration;
 
 internal static class LockRegistration
 {
     public static void Add(BackupsBuilder builder)
     {
-        // TODO: register what both locks need.
+        // Nothing: each lock comes with the database it belongs to.
     }
 
     public static void UsePostgresLock(BackupsBuilder builder, Func<IServiceProvider, string> connectionString)
     {
-        // TODO: register the Postgres advisory lock as IBackupLock.
+        builder.Services.AddSingleton<IBackupLock>(provider => new PostgresBackupLock(
+            () => connectionString(provider), provider.GetRequiredService<TimeProvider>()));
     }
 
     public static void UseInProcessLock(BackupsBuilder builder)
     {
-        // TODO: register the in-process IBackupLock.
+        builder.Services.AddSingleton<IBackupLock, InProcessBackupLock>();
     }
 }
