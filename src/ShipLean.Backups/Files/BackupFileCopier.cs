@@ -73,6 +73,8 @@ public sealed partial class BackupFileCopier(
         var copied = 0;
         var missing = 0;
         long bytes = 0;
+        var uploaded = new HashSet<string>(StringComparer.Ordinal);
+        var older = new HashSet<string>(StringComparer.Ordinal);
         await foreach (var file in files.WithCancellation(cancellationToken))
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -95,16 +97,22 @@ public sealed partial class BackupFileCopier(
                 bytes += await UploadAsync(destination, prefix, generation, passphrase, file.Key, content, cancellationToken);
                 copied++;
                 version = content.Version;
-                held.AddUploaded(generation, new BackupFile(file.Key, version));
+                var copy = new BackupFile(file.Key, version);
+                held.AddUploaded(generation, copy);
+                uploaded.Add(BackupObjectNames.File(prefix, generation, copy));
             }
 
-            // Only now that the bucket holds this version. A newer one stays: another run may have made it.
+            // A newer version stays: another run may have made it.
             if (version is not null)
             {
-                removed += await DeleteAsync(destination, held.OlderThan(file.Key, version), cancellationToken);
+                older.UnionWith(held.OlderThan(file.Key, version));
             }
         }
 
+        // Older versions go only once the newer ones are seen to be there.
+        uploaded.ExceptWith(older);
+        await CheckStoredAsync(destination, string.Create(CultureInfo.InvariantCulture, $"{layout}g{generation}/"), uploaded, cancellationToken);
+        removed += await DeleteAsync(destination, older, cancellationToken);
         return new FileCopyResult(copied, bytes, missing, removed);
     }
 
@@ -131,6 +139,29 @@ public sealed partial class BackupFileCopier(
         }
 
         return await DeleteAsync(destination, doomed, cancellationToken);
+    }
+
+    // An upload that went well can still be gone: a drive that was away for a moment took it on the local disk, under the
+    // mount point, where nobody sees it once the drive is back.
+    private static async Task CheckStoredAsync(
+        IBackupDestination destination, string folder, HashSet<string> uploaded, CancellationToken cancellationToken)
+    {
+        if (uploaded.Count == 0)
+        {
+            return;
+        }
+
+        await foreach (var stored in destination.ListAsync(folder, cancellationToken))
+        {
+            uploaded.Remove(stored.Key);
+        }
+
+        if (uploaded.Count > 0)
+        {
+            throw new BackupDestinationException(
+                $"{uploaded.Count} of the files copied in this run are not at the destination, such as '{uploaded.First()}'. "
+                + "If it is a network drive, it may have been away for a while. The next run copies them again.");
+        }
     }
 
     // The file copies under a folder. A name that doesn't parse is not ours to count or delete.

@@ -20,6 +20,9 @@ internal sealed class ScriptedDestination(InMemoryBackupDestination inner) : IBa
     // Every prefix listed, in order.
     public IReadOnlyList<string> Listed => _listed;
 
+    // Puts of these keys go well and are lost, as when a drive is away for a moment.
+    public ISet<string> LosesPutsOf { get; } = new HashSet<string>(StringComparer.Ordinal);
+
     // Runs before each delete.
     public Action<string> Deleting { get; set; } = _ => { };
 
@@ -36,7 +39,7 @@ internal sealed class ScriptedDestination(InMemoryBackupDestination inner) : IBa
     public Task PutAsync(string key, Stream content, CancellationToken cancellationToken)
     {
         _writes.Add($"put {key}");
-        return inner.PutAsync(key, content, cancellationToken);
+        return LosesPutsOf.Contains(key) ? Task.CompletedTask : inner.PutAsync(key, content, cancellationToken);
     }
 
     public Task<bool> ExistsAsync(string key, CancellationToken cancellationToken)

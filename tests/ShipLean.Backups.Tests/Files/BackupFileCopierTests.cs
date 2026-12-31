@@ -213,6 +213,37 @@ public class BackupFileCopierTests
         (await KeysAsync()).ShouldBe([Name(1, "a", 1)]);
     }
 
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Copy_WhenAnUploadedCopyIsNotThere_ShouldFailAndDeleteNoOlderVersion(bool keepOld)
+    {
+        var files = new InMemoryBackupFiles(keepOld ? VersionedKeepOld : Versioned);
+        await PutAsync(files, "a", "old");
+        await PutAsync(files, "b", "old");
+        await CopyAsync(files, 1);
+        await PutAsync(files, "a", "new");
+        await PutAsync(files, "b", "new");
+        _destination.LosesPutsOf.Add(Name(1, "b", 4));
+
+        var thrown = await Should.ThrowAsync<BackupDestinationException>(() => CopyAsync(files, 1));
+
+        thrown.Message.ShouldContain(Name(1, "b", 4));
+        (await KeysAsync()).ShouldBe([Name(1, "a", 1), Name(1, "b", 2), Name(1, "a", 3)]);
+        _destination.LosesPutsOf.Clear();
+        await CopyAsync(files, 1);
+        (await KeysAsync()).ShouldBe([Name(1, "a", 3), Name(1, "b", 4)]);
+    }
+
+    [Test]
+    public async Task Copy_WhenACopyWithoutVersionsIsNotThere_ShouldFail()
+    {
+        var files = new InMemoryBackupFiles(Plain);
+        await PutAsync(files, "a", "alpha");
+        _destination.LosesPutsOf.Add(Name(1, "a"));
+
+        await Should.ThrowAsync<BackupDestinationException>(() => CopyAsync(files, 1));
+    }
+
     [Test]
     public async Task Copy_WhenReplacedAndOldCopiesKept_ShouldDeleteOlderVersionsInEveryGeneration()
     {
