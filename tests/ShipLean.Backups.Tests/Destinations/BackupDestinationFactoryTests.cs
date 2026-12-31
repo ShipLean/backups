@@ -13,7 +13,7 @@ public class BackupDestinationFactoryTests
     [Test]
     public void Factory_WhenProviderUnknown_ShouldThrowDestinationException()
     {
-        var factory = new BackupDestinationFactory([new S3BackupDestinationProvider(Options), new OtherProvider()]);
+        var factory = new BackupDestinationFactory([new OtherProvider(), new S3BackupDestinationProvider(Options)]);
 
         var thrown = Should.Throw<BackupDestinationException>(() => factory.Create(new BackupDestinationConfig("ftp", null)));
 

@@ -222,6 +222,18 @@ public class S3BackupDestinationTests
         result.Step.ShouldBe(BackupProbeResult.WriteStep);
     }
 
+    [TestCase("not a url:the-password@", "eu-west-1")]
+    [TestCase(null, "the-password/x")]
+    public void Create_WhenEndpointOrRegionInvalid_ShouldThrowWithoutRepeatingIt(string? endpointUrl, string region)
+    {
+        var config = new S3DestinationConfig(region, endpointUrl, "b", "", false, "id", "secret");
+
+        var thrown = Should.Throw<BackupDestinationException>(() => new S3BackupDestination(config, Options));
+
+        thrown.ToString().ShouldNotContain("the-password");
+        thrown.Message.ShouldBe("The s3 backup destination's endpoint URL or region is not valid.");
+    }
+
     [Test]
     public async Task Probe_WhenProductSet_ShouldNameTheObjectAfterIt()
     {

@@ -1,6 +1,7 @@
 using Amazon;
 using Amazon.Runtime;
 using Amazon.S3;
+
 namespace ShipLean.Backups.Destinations.S3;
 
 // How the SDK client for an S3 backup destination is set up: its config, and the keys it signs with. Credentials is null
@@ -10,6 +11,27 @@ namespace ShipLean.Backups.Destinations.S3;
 public sealed record S3ClientSettings(AmazonS3Config Config, AWSCredentials? Credentials)
 {
     public static S3ClientSettings From(S3DestinationConfig destination)
+    {
+        var config = Checked(() => ConfigFor(destination));
+
+        var hasKeyId = !string.IsNullOrEmpty(destination.AccessKeyId);
+        var hasSecret = !string.IsNullOrEmpty(destination.SecretKey);
+        if (hasKeyId != hasSecret)
+        {
+            throw new BackupDestinationException("The s3 backup destination needs both an access key id and a secret key, or neither.");
+        }
+
+        AWSCredentials? credentials = hasKeyId ? new BasicAWSCredentials(destination.AccessKeyId, destination.SecretKey) : null;
+        return new S3ClientSettings(config, credentials);
+    }
+
+    // Leaves out the credentials, so the settings are safe to log.
+    public override string ToString()
+        => $"S3ClientSettings {{ ServiceURL = {Config.ServiceURL}, Region = {Config.RegionEndpoint?.SystemName ?? Config.AuthenticationRegion}, ForcePathStyle = {Config.ForcePathStyle}, Credentials = {(Credentials is null ? "default chain" : "***")} }}";
+
+    public AmazonS3Client CreateClient() => Checked(() => Credentials is null ? new AmazonS3Client(Config) : new AmazonS3Client(Credentials, Config));
+
+    private static AmazonS3Config ConfigFor(S3DestinationConfig destination)
     {
         var config = new AmazonS3Config
         {
@@ -27,20 +49,19 @@ public sealed record S3ClientSettings(AmazonS3Config Config, AWSCredentials? Cre
             config.RegionEndpoint = RegionEndpoint.GetBySystemName(destination.Region);
         }
 
-        var hasKeyId = !string.IsNullOrEmpty(destination.AccessKeyId);
-        var hasSecret = !string.IsNullOrEmpty(destination.SecretKey);
-        if (hasKeyId != hasSecret)
-        {
-            throw new BackupDestinationException("The s3 backup destination needs both an access key id and a secret key, or neither.");
-        }
-
-        AWSCredentials? credentials = hasKeyId ? new BasicAWSCredentials(destination.AccessKeyId, destination.SecretKey) : null;
-        return new S3ClientSettings(config, credentials);
+        return config;
     }
 
-    // Leaves out the credentials, so the settings are safe to log.
-    public override string ToString()
-        => $"S3ClientSettings {{ ServiceURL = {Config.ServiceURL}, Region = {Config.RegionEndpoint?.SystemName ?? Config.AuthenticationRegion}, ForcePathStyle = {Config.ForcePathStyle}, Credentials = {(Credentials is null ? "default chain" : "***")} }}";
-
-    public AmazonS3Client CreateClient() => Credentials is null ? new AmazonS3Client(Config) : new AmazonS3Client(Credentials, Config);
+    // The SDK refuses a bad endpoint URL or region by repeating it, and a URL can hold a password.
+    private static T Checked<T>(Func<T> make)
+    {
+        try
+        {
+            return make();
+        }
+        catch (AmazonClientException)
+        {
+            throw new BackupDestinationException("The s3 backup destination's endpoint URL or region is not valid.");
+        }
+    }
 }
