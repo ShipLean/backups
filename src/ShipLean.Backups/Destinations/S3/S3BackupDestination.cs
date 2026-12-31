@@ -196,6 +196,10 @@ public sealed partial class S3BackupDestination : IBackupDestination
         {
             throw new BackupDestinationException($"S3 read failed: the bucket '{_config.Bucket}' does not exist.");
         }
+        catch (AmazonS3Exception e) when (e.StatusCode == HttpStatusCode.Forbidden)
+        {
+            // The bucket is there, but the key may be limited to a prefix in it.
+        }
     }
 
     // Best effort, for the probe object: what is being reported is the probe's own failure or cancellation.

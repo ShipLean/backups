@@ -180,8 +180,30 @@ public class S3BackupDestinationFailureTests
         server.Requests.Select(r => r.Method).ShouldBe(["HEAD", "HEAD"]);
     }
 
+    // A key limited to a prefix may not ask about the bucket.
+    [Test]
+    public async Task Exists_WhenKeyMissingAndBucketRefusesToAnswer_ShouldBeFalse()
+    {
+        using var server = new Server(r => Server.Error(IsKey(r) ? HttpStatusCode.NotFound : HttpStatusCode.Forbidden, "Scripted"));
+        await using var destination = Destination(server);
+
+        var exists = await destination.ExistsAsync("a", CancellationToken.None);
+
+        exists.ShouldBeFalse();
+    }
+
+    [Test]
+    public async Task Exists_WhenTheKeyItselfIsRefused_ShouldThrow()
+    {
+        using var server = new Server(_ => Server.Error(HttpStatusCode.Forbidden, "Scripted"));
+        await using var destination = Destination(server);
+
+        var thrown = await Should.ThrowAsync<BackupDestinationException>(() => destination.ExistsAsync("a", CancellationToken.None));
+
+        thrown.Message.ShouldContain("403");
+    }
+
     [TestCase(HttpStatusCode.NotFound, "S3 read failed: the bucket 'scripted' does not exist.")]
-    [TestCase(HttpStatusCode.Forbidden, "403")]
     [TestCase(HttpStatusCode.MovedPermanently, "301")]
     [TestCase(HttpStatusCode.NotImplemented, "501")]
     public async Task Exists_WhenKeyMissingAndBucketNotConfirmed_ShouldThrow(HttpStatusCode bucketAnswer, string expected)
