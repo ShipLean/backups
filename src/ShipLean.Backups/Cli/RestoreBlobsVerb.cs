@@ -12,6 +12,8 @@ internal sealed class RestoreBlobsVerb(
 {
     private const string ArchiveSuffix = ".tar" + CliFiles.Suffix;
 
+    private const string ArchiveAdvice = $"An app that keeps its files in the backup itself has them in the newest {ArchiveSuffix} file: give that file as --in.";
+
     // The keys this run has put, each with the version it put.
     private readonly Dictionary<string, string?> _put = new(StringComparer.Ordinal);
     // The keys whose newest copy failed, each with that copy's path.
@@ -19,6 +21,8 @@ internal sealed class RestoreBlobsVerb(
     private int _restored;
     private int _skipped;
     private int _failed;
+    private int _undecrypted;
+    private bool _diskFailed;
     private bool _heldBack;
     private string _folder = ".";
 
@@ -58,68 +62,93 @@ internal sealed class RestoreBlobsVerb(
             return 2;
         }
 
-        // A whole destination may be downloaded, and its database dumps aren't files to restore here.
+        _folder = folder;
+        // A whole destination may be downloaded, and what its runs stored isn't a file to restore here.
         var names = new BackupObjectNames(options);
-        var files = objects.Where(path => !RestoreCopy.IsDatabase(names, path)).ToList();
-        if (files.Count < objects.Count)
+        var runs = objects.Where(path => RestoreCopy.IsRun(names, path)).ToList();
+        if (runs.Count == objects.Count)
         {
-            await output.WriteLineAsync($"Database backups left alone: {objects.Count - files.Count}. decrypt-backup gives a database back.");
-        }
-
-        if (files.Count == 0)
-        {
-            await error.WriteLineAsync($"{folder}: it holds database backups only, so there was nothing to restore.");
+            await error.WriteLineAsync($"{folder}: it holds database backups only, so there was nothing to restore. {ArchiveAdvice}");
             return 2;
         }
 
-        _folder = folder;
-        var undecrypted = 0;
-        var diskFailed = false;
-        foreach (var copy in RestoreCopy.NewestFirst(files))
+        foreach (var copy in RestoreCopy.NewestFirst(objects.Except(runs, StringComparer.Ordinal).ToList()))
         {
-            var path = copy.Path;
-            try
-            {
-                await RestoreObjectAsync(path, passphrase, cancellationToken);
-            }
-            catch (Exception ex) when (ex is BackupDecryptException or InvalidDataException or IOException or UnauthorizedAccessException)
-            {
-                _failed++;
-                if (copy.Key is not null)
-                {
-                    _unrestored.TryAdd(copy.Key, path);
-                }
+            await TryAsync(copy.Path, copy.Key, () => RestoreObjectAsync(copy.Path, passphrase, cancellationToken));
+        }
 
-                undecrypted += ex is BackupDecryptException ? 1 : 0;
-                diskFailed |= ex is IOException;
-                await error.WriteLineAsync($"{path}: {ex.Message}");
-                if (ex is InvalidDataException && path.EndsWith(ArchiveSuffix, StringComparison.Ordinal))
-                {
-                    await error.WriteLineAsync("If this is a backup's archive, give the file itself as --in to restore the files in it.");
-                }
-            }
+        if (runs.Count > 0)
+        {
+            await output.WriteLineAsync($"Database backups left alone: {runs.Count}. decrypt-backup gives a database back.");
+        }
+
+        // An app may have moved its files into the archive since these copies were made. Then the newest run holds the
+        // files, and success here would hide that they are missing.
+        var filesInArchive = false;
+        if (RestoreCopy.NewestRun(runs) is { } newest && newest.EndsWith(ArchiveSuffix, StringComparison.Ordinal))
+        {
+            await TryAsync(newest, null, async () => filesInArchive = await HoldsFilesAsync(newest, passphrase, cancellationToken));
         }
 
         await ReportAsync();
-        await AdviseAsync(undecrypted, diskFailed);
-        return _failed == 0 ? 0 : 1;
-    }
-
-    private async Task AdviseAsync(int undecrypted, bool diskFailed)
-    {
-        if (undecrypted > 0)
+        await AdviseAsync();
+        if (filesInArchive)
         {
-            await error.WriteLineAsync($"Files that could not be decrypted: {undecrypted}. They need another passphrase, or they are damaged.");
-            await error.WriteLineAsync("- Files of another generation (g1, g2, ...): run the same command again with that generation's passphrase. Files of the other generations fail in each run; that is expected.");
-            await error.WriteLineAsync("- A damaged file: download it again and run the same command again, before you restore a folder of an older generation.");
+            await error.WriteLineAsync($"{RestoreCopy.NewestRun(runs)}: the newest backup holds files too, and they were not restored. {ArchiveAdvice}");
         }
 
-        if (_failed > undecrypted)
+        return _failed == 0 && !filesInArchive ? 0 : 1;
+    }
+
+    // False when the archive holds only a database and folders.
+    private async Task<bool> HoldsFilesAsync(string path, string passphrase, CancellationToken cancellationToken)
+    {
+        await using var plain = tempFiles.Create();
+        await DecryptAsync(path, plain, passphrase, cancellationToken);
+        return await new BackupArchiveReader(plain).ReadAsync(cancellationToken)
+            .AnyAsync(entry => entry.Kind == BackupArchiveEntryKind.File, cancellationToken);
+    }
+
+    // Counts and prints what goes wrong with one object, so that the rest still gets its turn.
+    private async Task TryAsync(string path, string? key, Func<Task> work)
+    {
+        try
+        {
+            await work();
+        }
+        catch (Exception ex) when (ex is BackupDecryptException or InvalidDataException or IOException or UnauthorizedAccessException)
+        {
+            _failed++;
+            if (key is not null)
+            {
+                _unrestored.TryAdd(key, path);
+            }
+
+            _undecrypted += ex is BackupDecryptException ? 1 : 0;
+            _diskFailed |= ex is IOException;
+            await error.WriteLineAsync($"{path}: {ex.Message}");
+            if (ex is InvalidDataException && path.EndsWith(ArchiveSuffix, StringComparison.Ordinal))
+            {
+                await error.WriteLineAsync("If this is a backup's archive, give the file itself as --in to restore the files in it.");
+            }
+        }
+    }
+
+    private async Task AdviseAsync()
+    {
+        if (_undecrypted > 0)
+        {
+            await error.WriteLineAsync($"Files that could not be decrypted: {_undecrypted}. They need another passphrase, or they are damaged.");
+            await error.WriteLineAsync("- Files of another generation (g1, g2, ...): run the same command again with that generation's passphrase. Files of the other generations fail in each run; that is expected.");
+            await error.WriteLineAsync("- A damaged file: download it again and run the same command again.");
+        }
+
+        if (_failed > _undecrypted)
         {
             await error.WriteLineAsync("Fix the errors above, then run the same command again. Take out of the folder what isn't one of the app's files.");
         }
 
-        if (diskFailed)
+        if (_diskFailed)
         {
             await error.WriteLineAsync(DiskAdvice);
         }

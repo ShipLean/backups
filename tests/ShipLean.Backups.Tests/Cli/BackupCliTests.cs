@@ -674,6 +674,24 @@ public class BackupCliTests
         run.Output.ShouldContain("failed 1.");
     }
 
+    // The archive tells it: a newer one that holds files means the copies outside are old.
+    [TestCase("20260302T120000Z-0123abcd-g1.tar", true, 1)]
+    [TestCase("20260302T120000Z-0123abcd-g1.tar", false, 0)]
+    [TestCase("20260228T120000Z-0123abcd-g1.tar", true, 0)]
+    public async Task RestoreBlobs_WhenTheDownloadHoldsArchives_ShouldFailOnlyWhenTheNewestHoldsFiles(string archive, bool withFiles, int exit)
+    {
+        Encrypted($"in/database/shiplean-{archive}.slbk", await ArchiveAsync(withFiles), Passphrase);
+        Encrypted("in/database/shiplean-20260301T120000Z-0123abcd-g1.dump.slbk", Plain(10), Passphrase);
+        await CopyAsync("attachments/g1", "attachments/one", "copied", Passphrase);
+
+        var run = await RunAsync(["restore-blobs", "--in", Path.Combine(_dir, "in")]);
+
+        run.Exit.ShouldBe(exit, run.Error);
+        run.Error.Contains("the newest backup holds files too", StringComparison.Ordinal).ShouldBe(exit == 1);
+        run.Output.ShouldContain("Restored 1, skipped 0 (already in the store; not checked for being older), failed 0.");
+        Directory.GetFiles(_temp).ShouldBeEmpty();
+    }
+
     [Test]
     public async Task RestoreBlobs_WhenTheFolderHoldsDatabaseBackupsOnly_ShouldExitTwo()
     {
@@ -683,6 +701,7 @@ public class BackupCliTests
 
         run.Exit.ShouldBe(2);
         run.Error.ShouldContain("nothing to restore");
+        run.Error.ShouldContain("give that file as --in");
     }
 
     [Test]
@@ -881,15 +900,18 @@ public class BackupCliTests
 
     private static MemoryStream Text(string text) => new(Encoding.UTF8.GetBytes(text));
 
-    private static async Task<byte[]> ArchiveAsync()
+    private static async Task<byte[]> ArchiveAsync(bool withFiles = true)
     {
         using var tar = new MemoryStream();
         await using (var writer = new BackupArchiveWriter(tar))
         {
             await writer.AddDatabaseAsync("sqlite", Text("rows"));
             await writer.AddFolderFileAsync("keys", "a/ring.xml", Text("ring"));
-            await writer.AddFileAsync("attachments/one", "image/png", Text("first"));
-            await writer.AddFileAsync("attachments/two", "text/plain", Text("second"));
+            if (withFiles)
+            {
+                await writer.AddFileAsync("attachments/one", "image/png", Text("first"));
+                await writer.AddFileAsync("attachments/two", "text/plain", Text("second"));
+            }
         }
 
         return tar.ToArray();
