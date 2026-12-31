@@ -174,6 +174,30 @@ public class BackupJobContentTests
         (await job.ArchiveAsync(run, config)).ShouldBe(["database.dump||DATABASE-COPY"]);
     }
 
+    [Test]
+    public async Task Run_WhenAFolderMayNotBeRead_ShouldSayWhichAndWhy()
+    {
+        if (OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess)
+        {
+            Assert.Ignore("Needs a user that file modes apply to.");
+            return;
+        }
+
+        var closed = Path.Combine(_folder.FullName, "sub");
+        using var job = new JobHarness { Folders = [new BackupFolder("keys", _folder.FullName)] };
+        File.SetUnixFileMode(closed, UnixFileMode.None);
+        try
+        {
+            var run = await job.RunAsync(JobHarness.Config());
+
+            run.Error.ShouldBe($"Copying the folders failed: The folder 'keys' can't be read: Access to the path '{closed}' is denied.");
+        }
+        finally
+        {
+            File.SetUnixFileMode(closed, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
     // Closing the encryptor or the archive after a failure writes a valid end, so only the job keeps half a backup out.
     [TestCase("throw", false)]
     [TestCase("throw", true)]

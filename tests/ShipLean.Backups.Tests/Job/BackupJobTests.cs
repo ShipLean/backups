@@ -314,6 +314,34 @@ public class BackupJobTests
         counted.ShouldBe([(1L, (object?)(succeeds ? "succeeded" : "failed"))]);
     }
 
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Run_WhenFinished_ShouldDisposeTheDestinationOnce(bool fails)
+    {
+        using var job = new JobHarness();
+        if (fails)
+        {
+            job.Inner.Fail(BackupProbeResult.WriteStep);
+        }
+
+        await job.RunAsync(JobHarness.Config());
+
+        job.Destination.Disposals.ShouldBe(1);
+    }
+
+    [Test]
+    public async Task Run_WhenStarted_ShouldSweepOldTemporaryFiles()
+    {
+        using var job = new JobHarness();
+        var left = Path.Combine(job.Temp.FullName, $"my-app-backup-{Guid.Empty:N}.tmp");
+        await File.WriteAllTextAsync(left, "a plain database");
+        File.SetLastWriteTimeUtc(left, JobHarness.Start.AddHours(-25).UtcDateTime);
+
+        await job.RunAsync(JobHarness.Config());
+
+        File.Exists(left).ShouldBeFalse();
+    }
+
     private sealed class ThrowingObserver : IBackupObserver
     {
         public void RunFinished(BackupRunFinished finished) => throw new InvalidOperationException("Password=hunter2");

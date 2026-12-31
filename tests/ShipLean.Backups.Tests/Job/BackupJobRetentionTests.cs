@@ -266,6 +266,104 @@ public class BackupJobRetentionTests
         job.Logs.All.ShouldNotContain("hunter2");
     }
 
+    // The claim keeps the newest complete run, which is no help when its object has gone.
+    [Test]
+    public async Task Run_WhenTheNewestCompleteBackupIsGone_ShouldKeepTheOneThatIsThere()
+    {
+        var files = await FilesAsync(Removing, "a");
+        using var job = new JobHarness { Files = files };
+        var first = await job.RunAsync(JobHarness.Config(keep: 2, files: true));
+        var second = await job.RunAsync(JobHarness.Config(keep: 2, files: true));
+        await job.Inner.DeleteAsync(second.DatabaseObjectKey!, CancellationToken.None);
+        await FailOnANewFileAsync(files, "b");
+
+        var third = await job.RunAsync(JobHarness.Config(keep: 1, files: true));
+
+        third.State.ShouldBe(BackupRunState.Failed);
+        job.Destination.Deletes.ShouldBeEmpty();
+        job.Row(first.Id).PrunedAt.ShouldBeNull();
+        (await job.KeysAsync("p/database/")).ShouldContain(first.DatabaseObjectKey!);
+        job.Logs.Warnings.ShouldContain(w => w.Contains(second.DatabaseObjectKey!, StringComparison.Ordinal));
+    }
+
+    // A clock that stepped back: the run just made is not the newest, and the one that is has gone.
+    [Test]
+    public async Task Run_WhenTheNewestCompleteBackupIsGone_ShouldRemoveNoGeneration()
+    {
+        using var job = new JobHarness { Files = await FilesAsync(Removing, "a") };
+        job.Clock.Advance(TimeSpan.FromHours(1));
+        var later = await job.RunAsync(JobHarness.Config(files: true));
+        await job.Inner.DeleteAsync(later.DatabaseObjectKey!, CancellationToken.None);
+
+        var earlier = await job.RunAsync(JobHarness.Config(files: true, generation: 2), startedAt: JobHarness.Start);
+
+        earlier.State.ShouldBe(BackupRunState.Succeeded);
+        (await job.KeysAsync("p/attachments/g1/")).Count.ShouldBe(1);
+    }
+
+    [Test]
+    public async Task Run_WhenAnotherDestinationsNewestBackupIsNotHere_ShouldStillPrune()
+    {
+        using var job = new JobHarness();
+        var first = await job.RunAsync(JobHarness.Config());
+        await job.RunAsync(JobHarness.Config(prefix: "elsewhere/"), destinationId: new string('b', 64));
+        job.Store.ThrowOn(nameof(IBackupRunStore.SucceedAsync), new InvalidOperationException("The store is gone."));
+
+        await job.RunAsync(JobHarness.Config(keep: 1));
+        job.Store.Recover(nameof(IBackupRunStore.SucceedAsync));
+        await job.RunAsync(JobHarness.Config(keep: 1));
+
+        job.Row(first.Id).PrunedAt.ShouldNotBeNull();
+    }
+
+    [TestCase("gone")]
+    [TestCase("unreadable")]
+    public async Task Run_WhenTheNewBackupIsNotThereBeforeTheSuccess_ShouldFail(string how)
+    {
+        using var job = new JobHarness { Files = await FilesAsync(Removing, "a") };
+        var first = await job.RunAsync(JobHarness.Config(keep: 1, files: true));
+        job.Destination.Stored = key =>
+        {
+            if (!key.Contains("attachments", StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            if (how == "gone")
+            {
+                job.Inner.DeleteAsync(job.Destination.Puts[^2], CancellationToken.None).IsCompletedSuccessfully.ShouldBeTrue();
+            }
+            else
+            {
+                job.Inner.Fail(BackupProbeResult.ReadStep);
+            }
+        };
+
+        var second = await job.RunAsync(JobHarness.Config(keep: 1, files: true, generation: 2));
+
+        second.State.ShouldBe(BackupRunState.Failed);
+        second.Error.ShouldNotBeNull().ShouldStartWith("Checking the stored backup failed: ");
+        job.Destination.Deletes.ShouldBeEmpty();
+        job.Row(first.Id).PrunedAt.ShouldBeNull();
+    }
+
+    [Test]
+    public async Task Run_WhenDeletingStopsForALostLock_ShouldNameTheBackupsLeft()
+    {
+        using var job = new JobHarness();
+        var first = await job.RunAsync(JobHarness.Config());
+        var second = await job.RunAsync(JobHarness.Config());
+        // Asked at the start, before the upload, the success, the claim and each delete: the second delete is refused.
+        job.Leasing = lease => new SilentlyLostLease(lease) { GoneFrom = 6 };
+
+        await job.RunAsync(JobHarness.Config(keep: 1));
+
+        var left = job.Logs.Warnings.Single(w => w.Contains("delete these by hand", StringComparison.Ordinal));
+        job.Destination.Deletes.ShouldBe([second.DatabaseObjectKey!]);
+        left.ShouldContain(first.DatabaseObjectKey!);
+        left.ShouldNotContain(second.DatabaseObjectKey!);
+    }
+
     [Test]
     public async Task Run_WhenOtherDestinationHasRuns_ShouldNotTouchThem()
     {

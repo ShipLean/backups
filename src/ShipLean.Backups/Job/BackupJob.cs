@@ -29,7 +29,11 @@ internal sealed partial class BackupJob(
     private const string SetupStep = "The destination could not be set up";
     private const string TempFileStep = "The temporary file could not be created";
     private const string UploadStep = "The upload failed";
+    private const string CheckStep = "Checking the stored backup failed";
     private const string RecordStep = "Recording the run failed";
+    private const string DriveGone =
+        "The folder holds none of the earlier backups, so the drive may not be mounted. "
+        + "Check it, or save the backup settings again to accept an empty folder.";
 
     // Long enough for a slow database or bucket, short enough that a stopping app isn't held up for long.
     private static readonly TimeSpan AfterUploadLimit = TimeSpan.FromSeconds(30);
@@ -51,10 +55,13 @@ internal sealed partial class BackupJob(
             SweepTemporaryFiles();
             destination = destinations.Create(snapshot.Destination);
             var prefix = snapshot.Destination.Prefix;
-            await CheckFolderStillThereAsync(run, snapshot, destination, token);
             // The lock may have gone between being taken and now.
             await lease.HoldAsync(token);
             var key = names.Run(prefix, run.StartedAt, run.Id, snapshot.PassphraseGeneration, writer.Extension);
+            if (await IsDriveGoneAsync(run, snapshot, destination, key, token))
+            {
+                throw new BackupDestinationException(DriveGone);
+            }
 
             BackupOutcome files;
             long bytes;
@@ -70,10 +77,13 @@ internal sealed partial class BackupJob(
                 await destination.PutAsync(key, temp, token);
             }
 
+            step = SetupStep;
+            await CheckDriveStayedAsync(run, snapshot, destination, key);
             step = RecordStep;
             if (!await RecordDatabaseAsync(run.Id, key, bytes))
             {
-                await DeleteUnrecordedAsync(destination, run.Id, key);
+                logger.LogWarning("Backup run {RunId} was closed by another instance after it uploaded {Key}, so it is deleted", run.Id, key);
+                await DeleteUnrecordedAsync(destination, key);
                 return;
             }
 
@@ -86,8 +96,15 @@ internal sealed partial class BackupJob(
                 files = new BackupOutcome(copies.Copied, copies.Bytes, copies.Missing);
             }
 
-            step = RecordStep;
+            // A success promises a backup that is stored, and the drive may have gone since the upload.
+            step = CheckStep;
             token.ThrowIfCancellationRequested();
+            if (!await destination.ExistsAsync(key, token))
+            {
+                throw new BackupDestinationException($"The backup {key} is no longer at the destination.");
+            }
+
+            step = RecordStep;
             await lease.HoldAsync(token);
             // The new backup counts before anything old is removed.
             succeeded = await store.SucceedAsync(run.Id, files, time.GetUtcNow(), token);
@@ -100,8 +117,10 @@ internal sealed partial class BackupJob(
             logger.LogInformation(
                 "Backup run {RunId} succeeded: {Key}, {Bytes} bytes, {Copied} files copied, {Missing} missing",
                 run.Id, key, bytes, files.FilesCopied, files.FilesMissing);
-            await retention.PruneAsync(run, lease, snapshot, destination, key, token);
-            await retention.RemoveUnusedGenerationsAsync(run, lease, snapshot, destination, key, files.FilesMissing, token);
+            if (await retention.PruneAsync(run, lease, snapshot, destination, key, token))
+            {
+                await retention.RemoveUnusedGenerationsAsync(run, lease, snapshot, destination, key, files.FilesMissing, token);
+            }
         }
         catch (Exception exception)
         {
@@ -133,44 +152,55 @@ internal sealed partial class BackupJob(
     }
 
     // A network drive that isn't mounted leaves an empty folder, and a backup into it would fill the local disk and report
-    // success. So when the log has a backup here since the settings were saved, it is gone and there is no other, the run
-    // fails before writing. Saving the settings again accepts an empty folder.
-    private async Task CheckFolderStillThereAsync(
-        BackupRun run, BackupConfig snapshot, IBackupDestination destination, CancellationToken cancellationToken)
+    // success. The drive is gone when the log has a backup here since the settings were saved, it is missing and there is
+    // no other but this run's own. Saving the settings again accepts an empty folder.
+    private async Task<bool> IsDriveGoneAsync(
+        BackupRun run, BackupConfig snapshot, IBackupDestination destination, string own, CancellationToken cancellationToken)
     {
-        if (snapshot.Destination.Provider != BackupDestinationConfig.FolderProvider
-            || await NewestStoredAsync(run, snapshot.UpdatedAt, cancellationToken) is not { } key
-            || await destination.ExistsAsync(key, cancellationToken))
+        if (snapshot.Destination.Provider != BackupDestinationConfig.FolderProvider)
         {
-            return;
+            return false;
+        }
+
+        var earlier = await store.NewestAsync(
+            r => r.Id != run.Id && r.DestinationId == run.DestinationId && r.DatabaseObjectKey is not null && r.PrunedAt is null,
+            snapshot.UpdatedAt,
+            cancellationToken);
+        if (earlier?.DatabaseObjectKey is not { } key || await destination.ExistsAsync(key, cancellationToken))
+        {
+            return false;
         }
 
         var listed = destination.ListAsync(BackupObjectNames.RunPrefix(snapshot.Destination.Prefix), cancellationToken);
-        await using var others = listed.GetAsyncEnumerator(cancellationToken);
-        if (!await others.MoveNextAsync())
-        {
-            throw new BackupDestinationException(
-                "The folder holds none of the earlier backups, so the drive may not be mounted. "
-                + "Check it, or save the backup settings again to accept an empty folder.");
-        }
+        await using var others = listed.Where(found => found.Key != own).GetAsyncEnumerator(cancellationToken);
+        return !await others.MoveNextAsync();
     }
 
-    // The object of the newest run since the settings were saved that should still be at this destination, or null. Failed
-    // runs pile up while a drive is away, so it reads further back until it passes that time.
-    private async Task<string?> NewestStoredAsync(BackupRun run, DateTimeOffset since, CancellationToken cancellationToken)
+    // The drive can go during a long dump, and a row for an object on the local disk would make every later run look
+    // there and find it. So the check is made again before the object is recorded, under a token of its own like the
+    // record itself. When it can't be made the object stays unrecorded.
+    private async Task CheckDriveStayedAsync(BackupRun run, BackupConfig snapshot, IBackupDestination destination, string key)
     {
-        var count = 100;
-        while (true)
+        using var limit = new CancellationTokenSource(AfterUploadLimit, time);
+        var gone = false;
+        var answered = false;
+        try
         {
-            var recent = await store.RecentAsync(count, cancellationToken);
-            var newest = recent.FirstOrDefault(r =>
-                r.Id != run.Id && r.DestinationId == run.DestinationId && r.DatabaseObjectKey is not null && r.PrunedAt is null && r.StartedAt > since);
-            if (newest is not null || recent.Count < count || recent[^1].StartedAt <= since || count == int.MaxValue)
+            gone = await IsDriveGoneAsync(run, snapshot, destination, key, limit.Token);
+            answered = true;
+        }
+        finally
+        {
+            if (!answered)
             {
-                return newest?.DatabaseObjectKey;
+                logger.LogWarning("Backup run {RunId} could not check the folder, so {Key} is left where it is and no run names it", run.Id, key);
             }
+        }
 
-            count = (int)Math.Min(count * 10L, int.MaxValue);
+        if (gone)
+        {
+            await DeleteUnrecordedAsync(destination, key);
+            throw new BackupDestinationException(DriveGone);
         }
     }
 
@@ -199,9 +229,8 @@ internal sealed partial class BackupJob(
         return written;
     }
 
-    private async Task DeleteUnrecordedAsync(IBackupDestination destination, Guid runId, string key)
+    private async Task DeleteUnrecordedAsync(IBackupDestination destination, string key)
     {
-        logger.LogWarning("Backup run {RunId} was closed by another instance after it uploaded {Key}, so it is deleted", runId, key);
         using var limit = new CancellationTokenSource(AfterUploadLimit, time);
         try
         {

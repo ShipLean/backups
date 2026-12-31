@@ -1,13 +1,17 @@
 using System.Runtime.CompilerServices;
-using ShipLean.Backups.Testing.Copying;
 
 namespace ShipLean.Backups.Tests.Job;
 
 // The in-memory destination with a hook before each step, and lists that can leave objects out.
-internal sealed class JobDestination(InMemoryBackupDestination inner) : IBackupDestination
+internal sealed class JobDestination(IBackupDestination behind) : IBackupDestination
 {
     private readonly List<string> _puts = [];
     private readonly List<string> _deletes = [];
+
+    // What it passes on to: the in-memory destination unless a test puts a real one here.
+    public IBackupDestination Behind { get; set; } = behind;
+
+    public int Disposals { get; private set; }
 
     public IReadOnlyList<string> Puts => _puts;
 
@@ -38,23 +42,23 @@ internal sealed class JobDestination(InMemoryBackupDestination inner) : IBackupD
     {
         Putting(key);
         _puts.Add(key);
-        await inner.PutAsync(key, content, cancellationToken);
+        await Behind.PutAsync(key, content, cancellationToken);
         Stored(key);
     }
 
-    public Task<bool> ExistsAsync(string key, CancellationToken cancellationToken) => inner.ExistsAsync(key, cancellationToken);
+    public Task<bool> ExistsAsync(string key, CancellationToken cancellationToken) => Behind.ExistsAsync(key, cancellationToken);
 
     public async Task DeleteAsync(string key, CancellationToken cancellationToken)
     {
         Deleting(key);
         _deletes.Add(key);
-        await inner.DeleteAsync(key, cancellationToken);
+        await Behind.DeleteAsync(key, cancellationToken);
     }
 
     public async IAsyncEnumerable<BackupObject> ListAsync(string prefix, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         Listing(prefix);
-        await foreach (var stored in inner.ListAsync(prefix, cancellationToken))
+        await foreach (var stored in Behind.ListAsync(prefix, cancellationToken))
         {
             if (!Hidden(stored.Key))
             {
@@ -63,7 +67,11 @@ internal sealed class JobDestination(InMemoryBackupDestination inner) : IBackupD
         }
     }
 
-    public Task<BackupProbeResult> ProbeAsync(CancellationToken cancellationToken) => inner.ProbeAsync(cancellationToken);
+    public Task<BackupProbeResult> ProbeAsync(CancellationToken cancellationToken) => Behind.ProbeAsync(cancellationToken);
 
-    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    public ValueTask DisposeAsync()
+    {
+        Disposals++;
+        return ValueTask.CompletedTask;
+    }
 }

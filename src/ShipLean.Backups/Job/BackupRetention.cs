@@ -14,37 +14,51 @@ internal sealed partial class BackupRetention(
     ILogger<BackupRetention> logger,
     IBackupFileSource? source = null)
 {
-    public async Task PruneAsync(
+    // False when the newest complete backup is not where the log says, so nothing at all may be deleted.
+    public async Task<bool> PruneAsync(
         BackupRun run, IBackupLease lease, BackupConfig snapshot, IBackupDestination destination, string key, CancellationToken cancellationToken)
     {
         if (snapshot.KeepCount < 1)
         {
             logger.LogWarning(
                 "Backup run {RunId} pruned nothing: the number of backups to keep is {KeepCount}, and it must be at least 1", run.Id, snapshot.KeepCount);
-            return;
+            return true;
         }
 
         if (run.DestinationId is not { } destinationId)
         {
             logger.LogWarning("Backup run {RunId} pruned nothing: it has no destination id", run.Id);
-            return;
+            return true;
         }
 
-        if (await ListRunsAsync(run.Id, destination, snapshot.Destination.Prefix, key, cancellationToken) is null)
+        if (await ListRunsAsync(run.Id, destination, snapshot.Destination.Prefix, key, cancellationToken) is not { } listed)
         {
-            return;
+            return true;
         }
 
         IReadOnlyList<BackupRun> claimed;
         try
         {
+            // The claim keeps the newest complete backup, which is worth nothing when its object is gone: an older one
+            // may be the last that is really there.
+            var complete = await store.NewestAsync(
+                r => r.State == BackupRunState.Succeeded && r.DestinationId == destinationId && r.DatabaseObjectKey is not null && r.PrunedAt is null,
+                DateTimeOffset.MinValue,
+                cancellationToken);
+            if (complete?.DatabaseObjectKey is { } kept && !listed.Contains(kept, StringComparer.Ordinal))
+            {
+                logger.LogWarning(
+                    "Backup run {RunId} deleted nothing: the newest complete backup {Key} is not at the destination", run.Id, kept);
+                return false;
+            }
+
             await lease.HoldAsync(cancellationToken);
             claimed = await store.ClaimPruneAsync(destinationId, snapshot.KeepCount, time.GetUtcNow(), cancellationToken);
         }
         catch (Exception exception)
         {
             LogClaimFailed(WithheldException.Loggable(exception), run.Id);
-            return;
+            return true;
         }
 
         for (var index = 0; index < claimed.Count; index++)
@@ -57,11 +71,13 @@ internal sealed partial class BackupRetention(
             {
                 LogDeletesStopped(
                     WithheldException.Loggable(exception), run.Id, string.Join(", ", claimed.Skip(index).Select(r => r.DatabaseObjectKey)));
-                return;
+                return true;
             }
 
             await DeleteAsync(destination, snapshot.Destination.Prefix, claimed[index], key, cancellationToken);
         }
+
+        return true;
     }
 
     public async Task RemoveUnusedGenerationsAsync(
