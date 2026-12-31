@@ -5,11 +5,12 @@ using ShipLean.Backups.Crypto;
 namespace ShipLean.Backups.Tests.Crypto;
 
 // Files that ShipLean's own engine wrote, recorded before it moved here. Each folder of Recordings holds the bucket's
-// objects and an expected.json with each generation's passphrase and the SHA-256 of what each object decrypts to.
+// objects and an expected.json with each generation's passphrase and the SHA-256 of what each object decrypts to. One with
+// a single generation has that generation's fields at the top.
 [TestFixture]
 public class RecordedBackupTests
 {
-    private static readonly string[] Recordings = ["legacy-shiplean"];
+    private static readonly string[] Recordings = ["legacy-shiplean", "legacy-shiplean-edge"];
 
     private readonly AesGcmBackupCipher _cipher = new(CipherTestOptions.ShipLean);
 
@@ -17,9 +18,7 @@ public class RecordedBackupTests
     public async Task Decrypt_WhenFileCameFromShipLean_ShouldGiveTheRecordedBytes(string recording, int generation, string key, string sha256)
     {
         using var expected = Expected(recording);
-        var passphrase = expected.RootElement.GetProperty("generations").EnumerateArray()
-            .Single(entry => entry.GetProperty("generation").GetInt32() == generation)
-            .GetProperty("passphrase").GetString()!;
+        var passphrase = Generations(expected).Single(entry => entry.Number == generation).Entry.GetProperty("passphrase").GetString()!;
         await using var encrypted = File.OpenRead(Path.Combine(Folder(recording), "bucket", key));
         using var output = new MemoryStream();
 
@@ -47,9 +46,8 @@ public class RecordedBackupTests
         foreach (var recording in Recordings)
         {
             using var expected = Expected(recording);
-            foreach (var generation in expected.RootElement.GetProperty("generations").EnumerateArray())
+            foreach (var (number, generation) in Generations(expected))
             {
-                var number = generation.GetProperty("generation").GetInt32();
                 var objects = generation.GetProperty("attachments").EnumerateArray().Prepend(generation.GetProperty("database"));
                 foreach (var entry in objects)
                 {
@@ -58,6 +56,11 @@ public class RecordedBackupTests
             }
         }
     }
+
+    private static IEnumerable<(int Number, JsonElement Entry)> Generations(JsonDocument expected) =>
+        expected.RootElement.TryGetProperty("generations", out var generations)
+            ? generations.EnumerateArray().Select(entry => (entry.GetProperty("generation").GetInt32(), entry))
+            : [(1, expected.RootElement)];
 
     private static string Folder(string recording) => Path.Combine(TestContext.CurrentContext.TestDirectory, "Fixtures", recording);
 
