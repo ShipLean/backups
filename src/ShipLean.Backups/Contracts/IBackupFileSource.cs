@@ -7,6 +7,8 @@ namespace ShipLean.Backups;
 // The bucket holds the newest version of a file, not its history: an older database restored later gets that version. Only
 // with CopyAgain can an older generation still hold an older one, until that generation goes as a whole.
 // With InRunArchive a key holds no line feed, which an archive can't store. A key that is listed twice is copied once.
+// OpenAsync is called while ListAsync is still being read, and files are uploaded in between, so a source gives the two
+// a connection each and holds no lock or transaction that a long upload would keep open.
 public interface IBackupFileSource
 {
     BackupFileRules Rules { get; }
