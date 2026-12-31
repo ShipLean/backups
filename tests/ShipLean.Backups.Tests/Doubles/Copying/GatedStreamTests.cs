@@ -33,4 +33,15 @@ public class GatedStreamTests
         await Should.ThrowAsync<OperationCanceledException>(() => waiting);
         limit.IsCancellationRequested.ShouldBeFalse();
     }
+    [Test]
+    public async Task Read_WhenReleasedAfterACancel_ShouldStillThrowOperationCanceled()
+    {
+        using var gated = new GatedStream();
+        using var cancel = new CancellationTokenSource();
+        await gated.ReadExactlyAsync(new byte[1]);
+        await cancel.CancelAsync();
+        gated.Release();
+
+        await Should.ThrowAsync<OperationCanceledException>(() => gated.ReadAsync(new byte[1], cancel.Token).AsTask());
+    }
 }
