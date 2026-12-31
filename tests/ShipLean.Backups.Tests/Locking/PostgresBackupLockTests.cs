@@ -143,6 +143,42 @@ public class PostgresBackupLockTests
         (await read.ExecuteScalarAsync()).ShouldBe("1min UTC");
     }
 
+    // The connection stays open and the lock stays taken, but the lease can no longer tell. A view of the test's own
+    // stands in front of pg_locks, and then stops working.
+    [Test]
+    public async Task Lease_WhenTheCheckItselfFails_ShouldSignalLostAndStillFreeTheLock()
+    {
+        const string BEFORE =
+            """
+            CREATE SCHEMA front;
+            CREATE VIEW front.pg_locks AS SELECT * FROM pg_catalog.pg_locks;
+            DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET search_path = front, pg_catalog', current_database()); END $$;
+            """;
+        const string BREAK = "CREATE OR REPLACE VIEW front.pg_locks AS SELECT * FROM pg_catalog.pg_locks WHERE 1 / (pid - pid) = 1";
+        const string REPAIR = "DROP VIEW front.pg_locks";
+        await using var observer = await _database.OpenAsync();
+        await ExecuteAsync(observer, BEFORE);
+        var backupLock = Lock();
+        var lease = (await backupLock.TryTakeAsync(default)).ShouldNotBeNull();
+        await lease.EnsureHeldAsync(default);
+        await ExecuteAsync(observer, BREAK);
+        await Should.ThrowAsync<PostgresException>(() => lease.EnsureHeldAsync(default));
+
+        await AdvanceUntilLostAsync(lease);
+
+        await Should.ThrowAsync<BackupLeaseLostException>(() => lease.EnsureHeldAsync(default));
+        await ExecuteAsync(observer, REPAIR);
+        (await backupLock.IsHeldAsync(default)).ShouldBeTrue();
+        await lease.DisposeAsync();
+        (await backupLock.IsHeldAsync(default)).ShouldBeFalse();
+    }
+
+    private static async Task ExecuteAsync(NpgsqlConnection connection, string sql)
+    {
+        await using var command = new NpgsqlCommand(sql, connection);
+        await command.ExecuteNonQueryAsync();
+    }
+
     private static async Task<bool> RunShipLeanAsync(NpgsqlConnection connection, string sql)
     {
         await using var command = new NpgsqlCommand(sql, connection);
