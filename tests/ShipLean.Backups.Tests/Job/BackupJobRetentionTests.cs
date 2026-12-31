@@ -1,0 +1,267 @@
+using ShipLean.Backups.Testing.Copying;
+using ShipLean.Backups.Testing.Runs;
+
+namespace ShipLean.Backups.Tests.Job;
+
+// What is deleted, and above all what is not.
+public class BackupJobRetentionTests
+{
+    private static readonly BackupFileRules Removing = new(FileCopyMode.OneObjectPerFile, removeUnusedGenerations: true);
+    private static readonly BackupFileRules RemovingLenient =
+        new(FileCopyMode.OneObjectPerFile, removeUnusedGenerations: true, unreadable: UnreadableFileRule.CountAndContinue);
+
+    [Test]
+    public async Task Run_WhenFilesFailAfterTheUpload_ShouldRecordTheObjectAndPrune()
+    {
+        var files = await FilesAsync(Removing, "a");
+        using var job = new JobHarness { Files = files };
+        var first = await job.RunAsync(JobHarness.Config(files: true));
+        var second = await job.RunAsync(JobHarness.Config(files: true));
+        await FailOnANewFileAsync(files, "b");
+
+        var third = await job.RunAsync(JobHarness.Config(keep: 1, files: true));
+
+        third.State.ShouldBe(BackupRunState.Failed);
+        third.Error.ShouldBe("Copying the files failed: File 'b' is listed but can't be read.");
+        third.DatabaseObjectKey.ShouldNotBeNull();
+        third.DatabaseBytes.GetValueOrDefault().ShouldBePositive();
+        (await job.KeysAsync("p/database/")).ShouldBe(new[] { second.DatabaseObjectKey!, third.DatabaseObjectKey }, ignoreOrder: true);
+        job.Row(first.Id).PrunedAt.ShouldNotBeNull();
+        job.Row(second.Id).PrunedAt.ShouldBeNull();
+    }
+
+    [Test]
+    public async Task Run_WhenFilesFailEveryNight_ShouldKeepTheLastCompleteBackup()
+    {
+        var files = await FilesAsync(Removing, "a");
+        using var job = new JobHarness { Files = files };
+        var complete = await job.RunAsync(JobHarness.Config(keep: 2, files: true));
+        await FailOnANewFileAsync(files, "b");
+
+        for (var night = 0; night < 5; night++)
+        {
+            (await job.RunAsync(JobHarness.Config(keep: 2, files: true))).State.ShouldBe(BackupRunState.Failed);
+        }
+
+        var kept = await job.KeysAsync("p/database/");
+        kept.Count.ShouldBe(3);
+        kept.ShouldContain(complete.DatabaseObjectKey!);
+    }
+
+    [Test]
+    public async Task Run_WhenFilesFailRightAfterANewPassphrase_ShouldKeepTheOldBackupAndItsFiles()
+    {
+        var files = await FilesAsync(Removing, "a");
+        using var job = new JobHarness { Files = files };
+        var first = await job.RunAsync(JobHarness.Config(keep: 1, files: true));
+        files.MakeUnreadable("a");
+
+        var second = await job.RunAsync(JobHarness.Config(keep: 1, files: true, generation: 2));
+
+        second.State.ShouldBe(BackupRunState.Failed);
+        (await job.KeysAsync()).ShouldBe(
+            ["p/attachments/g1/a.slbk", first.DatabaseObjectKey!, second.DatabaseObjectKey!], ignoreOrder: true);
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task Run_WhenAPrunedFileIsStillThere_ShouldKeepItsGeneration(bool stillThere)
+    {
+        using var job = new JobHarness { Files = await FilesAsync(Removing, "a") };
+        var first = await job.RunAsync(JobHarness.Config(keep: 1, files: true));
+        job.Destination.Deleting = key =>
+        {
+            if (stillThere && key == first.DatabaseObjectKey)
+            {
+                throw new BackupDestinationException("Refused.");
+            }
+        };
+
+        var second = await job.RunAsync(JobHarness.Config(keep: 1, files: true, generation: 2));
+
+        second.State.ShouldBe(BackupRunState.Succeeded);
+        job.Row(first.Id).PrunedAt.ShouldNotBeNull();
+        (await job.KeysAsync("p/attachments/g1/")).Count.ShouldBe(stillThere ? 1 : 0);
+        (await job.KeysAsync("p/attachments/g2/")).Count.ShouldBe(1);
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task Run_WhenAFileWasUnreadable_ShouldRemoveNoGeneration(bool unreadable)
+    {
+        var files = await FilesAsync(RemovingLenient, "a", "b");
+        using var job = new JobHarness { Files = files };
+        await job.RunAsync(JobHarness.Config(keep: 1, files: true));
+        if (unreadable)
+        {
+            files.MakeUnreadable("b");
+        }
+
+        var second = await job.RunAsync(JobHarness.Config(keep: 1, files: true, generation: 2));
+
+        second.State.ShouldBe(BackupRunState.Succeeded);
+        second.FilesMissing.ShouldBe(unreadable ? 1 : 0);
+        (await job.KeysAsync("p/attachments/g1/")).Count.ShouldBe(unreadable ? 2 : 0);
+    }
+
+    [Test]
+    public async Task Run_WhenFilesAreOff_ShouldRemoveNoGeneration()
+    {
+        using var job = new JobHarness { Files = await FilesAsync(Removing, "a") };
+        await job.RunAsync(JobHarness.Config(keep: 1, files: true));
+
+        var second = await job.RunAsync(JobHarness.Config(keep: 1, files: false, generation: 2));
+
+        second.State.ShouldBe(BackupRunState.Succeeded);
+        (await job.KeysAsync("p/attachments/")).ShouldBe(["p/attachments/g1/a.slbk"]);
+    }
+
+    [Test]
+    public async Task Run_WhenANameUnderDatabaseIsNotABackup_ShouldRemoveNoGeneration()
+    {
+        using var job = new JobHarness { Files = await FilesAsync(Removing, "a") };
+        await job.RunAsync(JobHarness.Config(keep: 1, files: true));
+        await job.Inner.PutAsync("p/database/by-hand.dump.slbk", new MemoryStream([1]), CancellationToken.None);
+
+        var second = await job.RunAsync(JobHarness.Config(keep: 1, files: true, generation: 2));
+
+        second.State.ShouldBe(BackupRunState.Succeeded);
+        (await job.KeysAsync("p/attachments/g1/")).Count.ShouldBe(1);
+        job.Logs.Warnings.ShouldContain(w => w.Contains("p/database/by-hand.dump.slbk", StringComparison.Ordinal));
+    }
+
+    [TestCase("hidden")]
+    [TestCase("failing")]
+    public async Task Run_WhenTheListDoesNotShowTheNewBackup_ShouldDeleteNothing(string how)
+    {
+        using var job = new JobHarness { Files = await FilesAsync(Removing, "a") };
+        var first = await job.RunAsync(JobHarness.Config(keep: 1, files: true));
+        job.Destination.Putting = key =>
+        {
+            if (how == "hidden" && key.StartsWith("p/database/", StringComparison.Ordinal))
+            {
+                job.Destination.Hidden = listed => listed == key;
+            }
+        };
+        job.Destination.Listing = prefix =>
+        {
+            if (how == "failing" && prefix == "p/database/")
+            {
+                throw new BackupDestinationException("The list failed.");
+            }
+        };
+
+        var second = await job.RunAsync(JobHarness.Config(keep: 1, files: true, generation: 2));
+
+        second.State.ShouldBe(BackupRunState.Succeeded);
+        job.Destination.Deletes.ShouldBeEmpty();
+        job.Row(first.Id).PrunedAt.ShouldBeNull();
+        job.Logs.Warnings.ShouldContain(w => w.Contains("deleted nothing", StringComparison.Ordinal));
+    }
+
+    [Test]
+    public async Task Run_WhenTheKeepCountIsBelowOne_ShouldPruneNothingAndSayWhy()
+    {
+        using var job = new JobHarness { Files = await FilesAsync(Removing, "a") };
+        var first = await job.RunAsync(JobHarness.Config(files: true));
+
+        var second = await job.RunAsync(JobHarness.Config(keep: 0, files: true, generation: 2));
+
+        second.State.ShouldBe(BackupRunState.Succeeded);
+        job.Destination.Deletes.ShouldBeEmpty();
+        job.Row(first.Id).PrunedAt.ShouldBeNull();
+        job.Logs.Warnings.ShouldContain(w => w.Contains("must be at least 1", StringComparison.Ordinal));
+    }
+
+    [Test]
+    public async Task Run_WhenPruneFails_ShouldStaySucceeded()
+    {
+        using var job = new JobHarness();
+        var first = await job.RunAsync(JobHarness.Config());
+        job.Store.ThrowOn(nameof(IBackupRunStore.ClaimPruneAsync), new InvalidOperationException("The claim failed."));
+
+        var second = await job.RunAsync(JobHarness.Config(keep: 1));
+
+        second.State.ShouldBe(BackupRunState.Succeeded);
+        job.Row(first.Id).PrunedAt.ShouldBeNull();
+        (await job.KeysAsync()).Count.ShouldBe(2);
+        job.Logs.Warnings.ShouldContain(w => w.Contains("claiming them failed", StringComparison.Ordinal));
+    }
+
+    [Test]
+    public async Task Run_WhenTheLockIsLostBeforeTheClaim_ShouldDeleteNothing()
+    {
+        using var job = new JobHarness();
+        var first = await job.RunAsync(JobHarness.Config());
+        job.Destination.Listing = _ => job.Lock.Lose();
+
+        var second = await job.RunAsync(JobHarness.Config(keep: 1));
+
+        second.State.ShouldBe(BackupRunState.Succeeded);
+        job.Row(first.Id).PrunedAt.ShouldBeNull();
+        job.Destination.Deletes.ShouldBeEmpty();
+    }
+
+    [Test]
+    public async Task Run_WhenOtherDestinationHasRuns_ShouldNotTouchThem()
+    {
+        using var job = new JobHarness();
+        var other = new string('b', 64);
+        var elsewhere = await job.RunAsync(JobHarness.Config(prefix: "elsewhere/"), destinationId: other);
+        await job.RunAsync(JobHarness.Config());
+
+        var last = await job.RunAsync(JobHarness.Config(keep: 1));
+
+        (await job.KeysAsync()).ShouldBe([elsewhere.DatabaseObjectKey!, last.DatabaseObjectKey!], ignoreOrder: true);
+        job.Row(elsewhere.Id).PrunedAt.ShouldBeNull();
+    }
+
+    // A clock that stepped back sorts the new backup as the oldest.
+    [Test]
+    public async Task Run_WhenTheClockSteppedBack_ShouldNotDeleteWhatItJustWrote()
+    {
+        using var job = new JobHarness();
+        job.Clock.Advance(TimeSpan.FromHours(1));
+        var later = await job.RunAsync(JobHarness.Config());
+        job.Store.ThrowOn(nameof(IBackupRunStore.SucceedAsync), new InvalidOperationException("The store is gone."));
+
+        var earlier = await job.RunAsync(JobHarness.Config(keep: 1), startedAt: JobHarness.Start);
+
+        (await job.KeysAsync()).ShouldBe([later.DatabaseObjectKey!, earlier.DatabaseObjectKey!], ignoreOrder: true);
+    }
+
+    [Test]
+    public async Task Run_WhenARowNamesSomethingElse_ShouldNotDeleteIt()
+    {
+        using var job = new JobHarness();
+        await job.Inner.PutAsync("p/precious", new MemoryStream([1]), CancellationToken.None);
+        var odd = BackupRuns.Running(job.Clock.GetUtcNow());
+        (await job.Store.TryAddRunningAsync(odd, CancellationToken.None)).ShouldBeNull();
+        (await job.Store.RecordDatabaseAsync(odd.Id, "p/precious", 1, CancellationToken.None)).ShouldBeTrue();
+        (await job.Store.FailAsync(odd.Id, "x", job.Clock.GetUtcNow(), CancellationToken.None)).ShouldBeTrue();
+        job.Clock.Advance(TimeSpan.FromMinutes(1));
+
+        var run = await job.RunAsync(JobHarness.Config(keep: 1));
+
+        run.State.ShouldBe(BackupRunState.Succeeded);
+        job.Row(odd.Id).PrunedAt.ShouldNotBeNull();
+        (await job.KeysAsync()).ShouldContain("p/precious");
+    }
+
+    private static async Task<InMemoryBackupFiles> FilesAsync(BackupFileRules rules, params string[] keys)
+    {
+        var files = new InMemoryBackupFiles(rules);
+        foreach (var key in keys)
+        {
+            await files.PutAsync(key, new MemoryStream([1, 2, 3]), "text/plain", CancellationToken.None);
+        }
+
+        return files;
+    }
+
+    private static async Task FailOnANewFileAsync(InMemoryBackupFiles files, string key)
+    {
+        await files.PutAsync(key, new MemoryStream([1]), "text/plain", CancellationToken.None);
+        files.MakeUnreadable(key);
+    }
+}
