@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using Microsoft.Data.Sqlite;
 
 namespace ShipLean.Backups.Tests.EndToEnd.Sqlite;
@@ -14,7 +15,8 @@ public sealed class NotesRunStore(NotesDatabase database) : IBackupRunStore
     private const string Running = "SELECT id FROM backup_runs WHERE state = 'Running'";
 
     private const string CloseAbandoned =
-        "UPDATE backup_runs SET state = 'Failed', error = $error, finished_at = $now WHERE id = $id AND state = 'Running'";
+        "UPDATE backup_runs SET state = 'Failed', error = $error, finished_at = $now "
+        + "WHERE state = 'Running' AND id IN (SELECT value FROM json_each($ids))";
 
     private const string Occurrence = "SELECT COUNT(*) FROM backup_runs WHERE scheduled_for = $scheduled_for";
 
@@ -66,16 +68,10 @@ public sealed class NotesRunStore(NotesDatabase database) : IBackupRunStore
         return ids;
     }
 
-    public async Task<int> CloseAbandonedAsync(IReadOnlyList<Guid> ids, string error, DateTimeOffset now, CancellationToken cancellationToken)
-    {
-        var closed = 0;
-        foreach (var id in ids)
-        {
-            closed += await ExecuteAsync(CloseAbandoned, cancellationToken, ("$id", Text(id)), ("$error", error), ("$now", now.UtcTicks));
-        }
-
-        return closed;
-    }
+    public Task<int> CloseAbandonedAsync(IReadOnlyList<Guid> ids, string error, DateTimeOffset now, CancellationToken cancellationToken) =>
+        ExecuteAsync(
+            CloseAbandoned, cancellationToken, ("$ids", JsonSerializer.Serialize(ids.Select(Text))), ("$error", error),
+            ("$now", now.UtcTicks));
 
     public async Task<BackupRefusal?> TryAddRunningAsync(BackupRun run, CancellationToken cancellationToken)
     {

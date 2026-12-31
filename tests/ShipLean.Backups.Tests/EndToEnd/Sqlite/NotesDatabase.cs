@@ -13,7 +13,7 @@ public sealed class NotesDatabase(string path)
         CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS sessions (id INTEGER PRIMARY KEY, token TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS files (key TEXT PRIMARY KEY, version INTEGER NOT NULL, content_type TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS deleted_files (key TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS deleted_files (key TEXT PRIMARY KEY, version INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS backup_runs (
             id TEXT PRIMARY KEY, trigger_kind TEXT NOT NULL, state TEXT NOT NULL, scheduled_for INTEGER, started_at INTEGER NOT NULL,
             finished_at INTEGER, requested_by TEXT, generation INTEGER NOT NULL, object_key TEXT, database_bytes INTEGER,
@@ -37,6 +37,17 @@ public sealed class NotesDatabase(string path)
         await using var connection = await OpenAsync(default);
         await using var command = Command(connection, sql, values);
         await command.ExecuteNonQueryAsync();
+    }
+
+    // Every statement of sql, or none of them.
+    public async Task TransactAsync(string sql, params (string Name, object Value)[] values)
+    {
+        await using var connection = await OpenAsync(default);
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync();
+        await using var command = Command(connection, sql, values);
+        command.Transaction = transaction;
+        await command.ExecuteNonQueryAsync();
+        await transaction.CommitAsync();
     }
 
     // Every row, its columns joined with '|'.

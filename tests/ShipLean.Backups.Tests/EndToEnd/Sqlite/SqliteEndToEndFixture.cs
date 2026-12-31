@@ -37,6 +37,14 @@ public abstract class SqliteEndToEndFixture
         await app.Files.SaveAsync("scan.pdf", "application/pdf", RandomNumberGenerator.GetBytes(3 * 1024 * 1024));
     }
 
+    // The version of each file, as the app's source names it.
+    protected static async Task<IReadOnlyDictionary<string, string>> VersionsAsync(NotesApp app) =>
+        await app.Files.ListAsync(default).ToDictionaryAsync(file => file.Key, file => file.Version!);
+
+    // Where a versioned file's copy lies at the destination.
+    protected static string Copy(int generation, IReadOnlyDictionary<string, string> versions, string key) =>
+        $"versioned/g{generation}/{versions[key]}/{key}.slbk";
+
     // Every object at the destination, as a path from its root.
     protected IReadOnlyList<string> DestinationObjects() =>
         Directory.EnumerateFiles(Destination, "*", SearchOption.AllDirectories)

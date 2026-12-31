@@ -13,7 +13,7 @@ public sealed class FolderTests : SqliteEndToEndFixture
         var missing = await app.BackUpAsync();
 
         missing.State.ShouldBe(BackupRunState.Failed);
-        missing.Error!.ShouldContain("folder");
+        missing.Error!.ShouldContain($"the folder '{drive}' doesn't exist and may not be mounted.");
         Directory.Exists(drive).ShouldBeFalse();
 
         Directory.CreateDirectory(drive);
@@ -26,7 +26,7 @@ public sealed class FolderTests : SqliteEndToEndFixture
         var empty = await app.BackUpAsync();
 
         empty.State.ShouldBe(BackupRunState.Failed);
-        empty.Error!.ShouldContain("may not be mounted");
+        empty.Error!.ShouldContain("The folder holds none of the earlier backups, so the drive may not be mounted.");
         Directory.EnumerateFileSystemEntries(drive).ShouldBeEmpty();
 
         // Gone again after it was in use.
@@ -34,6 +34,7 @@ public sealed class FolderTests : SqliteEndToEndFixture
         var gone = await app.BackUpAsync();
 
         gone.State.ShouldBe(BackupRunState.Failed);
+        gone.Error!.ShouldContain($"the folder '{drive}' doesn't exist and may not be mounted.");
         Directory.Exists(drive).ShouldBeFalse();
         Directory.EnumerateFileSystemEntries(app.TempFolder).ShouldBeEmpty();
 
