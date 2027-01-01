@@ -9,7 +9,7 @@
     <IsPackable>false</IsPackable>
   </PropertyGroup>
 
-  <!-- What both packages say about themselves. The release workflow passes the version from the tag. -->
+  <!-- What both packages say about themselves. The release workflow passes the version. -->
   <PropertyGroup>
     <Version>0.1.0-dev</Version>
     <Authors>ShipLean</Authors>

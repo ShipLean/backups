@@ -1,9 +1,13 @@
 name: release
 
-# A tag v1.2.3 publishes version 1.2.3 of both packages to nuget.org.
+# Every merge to main publishes both packages to nuget.org. The last part of the version is this workflow's run number;
+# change the first two parts here when an app has to change its code to upgrade.
 on:
   push:
-    tags: ['v*']
+    branches: [main]
+
+env:
+  VERSION: 0.1.${{ github.run_number }}
 
 permissions:
   contents: read
@@ -27,8 +31,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends postgresql-client-18
           echo /usr/lib/postgresql/18/bin >> "$GITHUB_PATH"
       - run: bash tests/run.sh
-      - name: Pack with the tag's version
-        run: dotnet pack Backups.slnx -c Release -o artifacts -p:Version="${GITHUB_REF_NAME#v}"
+      - run: dotnet pack Backups.slnx -c Release -o artifacts -p:Version="$VERSION"
       - uses: actions/upload-artifact@v4
         with:
           name: packages

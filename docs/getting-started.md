@@ -5,7 +5,7 @@ You write two or three small classes and one registration. The package does the 
 ## Install
 
 ```sh
-dotnet add package ShipLean.Backups --version 0.1.0-preview.1
+dotnet add package ShipLean.Backups
 ```
 
 An app on SQLite also adds the native library, because the package brings none:
