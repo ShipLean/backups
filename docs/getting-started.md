@@ -237,7 +237,8 @@ if (args.Length > 0 && BackupCli.Handles(args[0]))
     var configuration = new ConfigurationBuilder().AddEnvironmentVariables().Build();
     return await BackupCli.RunAsync(
         args, Console.In, Console.Out, Console.Error, configuration,
-        new BackupCliOptions(AppBackups.Options, settings => new DiskFileTarget(settings), "MYAPP_FILES_ROOT"));
+        new BackupCliOptions(
+            AppBackups.Options, settings => new DiskFileTarget(settings), "MYAPP_FILES_ROOT", FileCopyMode.OneObjectPerFile));
 }
 
 var builder = WebApplication.CreateBuilder(args);
@@ -246,7 +247,7 @@ await builder.Build().RunAsync();
 return 0;
 ```
 
-The verbs are `decrypt-backup` and `restore-blobs`. `restore-blobs` puts files through your `IBackupFileTarget`, which is opened from configuration alone. The last argument of `BackupCliOptions` names the settings it reads; the usage text prints it. For bad settings, throw `FormatException`, `ArgumentException` or `InvalidOperationException` with a message that names the setting and not its value.
+The verbs are `decrypt-backup` and `restore-blobs`. `restore-blobs` puts files through your `IBackupFileTarget`, which is opened from configuration alone. `"MYAPP_FILES_ROOT"` names the settings it reads; the usage text prints it. The last argument is the `mode` of your file source. With `InRunArchive`, `restore-blobs` refuses a folder and asks for the backup itself, so that copies from before a change of mode are never restored over newer files. For bad settings, throw `FormatException`, `ArgumentException` or `InvalidOperationException` with a message that names the setting and not its value.
 
 ```csharp
 using ShipLean.Backups;

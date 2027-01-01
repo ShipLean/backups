@@ -133,15 +133,13 @@ Database backups left alone: 14. decrypt-backup gives a database back.
 Restored 120, skipped 0 (already in the store; not checked for being older), failed 0.
 ```
 
-If the newest run under `database/` is an archive, the command opens it. An archive that holds only the database and folders is fine. If it holds files, the command exits with 1 and tells you to give that archive as `--in`, as below.
-
-If the passphrase changed at some point, the folder holds copies from several generations. Run the same command once for each passphrase, in any order: set `MYAPP_BACKUP_PASSPHRASE` again and repeat. Files of the other generations are counted as failed in every run, so **no run exits with 0**. That is expected. You are done when every generation has had its run and the only failures left are files of other generations. In a run, a message that names a file with that run's own `g` number is a real failure. An archive under `database/` from another generation can show up among the failures too. An older copy of a file is not restored while its newer copy in the folder fails, so it can appear as `not restored, because the newer copy ... failed` until you have run that newer generation's passphrase. If the newer copy is damaged and you can't download a good one, take it out of the folder and run that older copy's generation again.
+If the passphrase changed at some point, the folder holds copies from several generations. Run the same command once for each passphrase, in any order: set `MYAPP_BACKUP_PASSPHRASE` again and repeat. Files of the other generations are counted as failed in every run, so **no run exits with 0**. That is expected. You are done when every generation has had its run and the only failures left are files of other generations. In a run, a message that names a file with that run's own `g` number is a real failure. An older copy of a file is not restored while its newer copy in the folder fails, so it can appear as `not restored, because the newer copy ... failed` until you have run that newer generation's passphrase. If the newer copy is damaged and you can't download a good one, take it out of the folder and run that older copy's generation again.
 
 After any other failure, fix what is printed and run the same command again. Don't add or remove `--overwrite` between runs: without it, a file that an earlier `--overwrite` run didn't get to replace is skipped and stays old. `--overwrite` is for replacing files that are in the store on purpose, newer ones included.
 
 A damaged file: download it again and run the command again.
 
-**Files in the archive.** Give `restore-blobs` the archive itself, still encrypted:
+**Files in the archive.** Give `restore-blobs` the archive you took the database from, still encrypted. It refuses the whole folder, and then names the newest archive:
 
 ```sh
 docker run --rm --user 1654:1654 -v "$PWD:/work" -v /data/files:/data/files \
