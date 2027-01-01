@@ -457,7 +457,7 @@ public class BackupCliTests
     public async Task Usage_WhenPrinted_ShouldNameTheAppsOwnSettings()
     {
         var options = new BackupCliOptions(
-            new BackupsOptions("acme", "Acme", "ACME_BK_") { FilesName = "recordings" }, _ => _store, "ACME_STORE_*");
+            new BackupsOptions("acme", "Acme", "ACME_BK_") { FilesName = "recordings" }, _ => _store, "ACME_STORE_*", FileCopyMode.OneObjectPerFile);
         var error = new StringWriter();
 
         var exit = await BackupCli.RunAsync(
@@ -658,8 +658,7 @@ public class BackupCliTests
         run.Output.ShouldContain("Restored 1, skipped 0");
     }
 
-    // Only what is certainly a dump is left alone: an archive holds files, and a file's own key may look like anything.
-    [TestCase("in/database/shiplean-20260301T120000Z-0123abcd-g1.tar.slbk")]
+    // Only what is certainly a backup of this app's database is left alone: a file's own key may look like anything.
     [TestCase("in/database/other-20260301T120000Z-0123abcd-g1.dump.slbk")]
     [TestCase("in/attachments/g1/shiplean-20260301T120000Z-0123abcd-g1.dump.slbk")]
     [TestCase("in/attachments/g1/database/shiplean-20260301T120000Z-0123abcd-g1.dump.slbk")]
@@ -674,22 +673,66 @@ public class BackupCliTests
         run.Output.ShouldContain("failed 1.");
     }
 
-    // The archive tells it: a newer one that holds files means the copies outside are old.
-    [TestCase("20260302T120000Z-0123abcd-g1.tar", true, 1)]
-    [TestCase("20260302T120000Z-0123abcd-g1.tar", false, 0)]
-    [TestCase("20260228T120000Z-0123abcd-g1.tar", true, 0)]
-    public async Task RestoreBlobs_WhenTheDownloadHoldsArchives_ShouldFailOnlyWhenTheNewestHoldsFiles(string archive, bool withFiles, int exit)
+    // Copies left from before the app moved its files into the archive are old, and the archive holds the newer ones.
+    [Test]
+    public async Task RestoreBlobs_WhenTheAppMovedItsFilesIntoTheArchive_ShouldEndWithTheArchivesFiles()
     {
-        Encrypted($"in/database/shiplean-{archive}.slbk", await ArchiveAsync(withFiles), Passphrase);
+        Encrypted("in/database/shiplean-20260301T120000Z-0123abcd-g1.tar.slbk", Plain(10), OtherPassphrase);
+        var newest = Encrypted("in/database/shiplean-20260302T120000Z-0123abcd-g1.tar.slbk", await ArchiveAsync(), Passphrase);
+        await CopyAsync("attachments/g1", "attachments/one", "old", Passphrase);
+
+        var folder = await RunAsync(["restore-blobs", "--in", Path.Combine(_dir, "in")], files: FileCopyMode.InRunArchive);
+        var puts = await _store.ListAsync(CancellationToken.None).CountAsync();
+        var file = await RunAsync(["restore-blobs", "--in", newest], files: FileCopyMode.InRunArchive);
+
+        folder.Exit.ShouldBe(2);
+        folder.Error.ShouldContain($"give one file as --in: {newest}");
+        puts.ShouldBe(0);
+        file.Exit.ShouldBe(0, file.Error);
+        await AssertBlobAsync("attachments/one", "image/png", "first");
+        await AssertBlobAsync("attachments/two", "text/plain", "second");
+    }
+
+    [Test]
+    public async Task RestoreBlobs_WhenTheFolderOfAnArchiveAppHasNoBackups_ShouldRestoreNothing()
+    {
+        await CopyAsync("attachments/g1", "attachments/one", "old", Passphrase);
+
+        var run = await RunAsync(["restore-blobs", "--in", Path.Combine(_dir, "in")], files: FileCopyMode.InRunArchive);
+
+        run.Exit.ShouldBe(2);
+        run.Error.ShouldContain("give one file as --in: the newest .tar.slbk file");
+        (await _store.ExistsAsync("attachments/one", CancellationToken.None)).ShouldBeFalse();
+    }
+
+    // The app's version moved the files into the archive, and this backup was made before that.
+    [Test]
+    public async Task RestoreBlobs_WhenTheBackupIsFromBeforeTheMove_ShouldRestoreTheCopies()
+    {
         Encrypted("in/database/shiplean-20260301T120000Z-0123abcd-g1.dump.slbk", Plain(10), Passphrase);
         await CopyAsync("attachments/g1", "attachments/one", "copied", Passphrase);
 
-        var run = await RunAsync(["restore-blobs", "--in", Path.Combine(_dir, "in")]);
+        var run = await RunAsync(["restore-blobs", "--in", Path.Combine(_dir, "in")], files: FileCopyMode.InRunArchive);
 
-        run.Exit.ShouldBe(exit, run.Error);
-        run.Error.Contains("the newest backup holds files too", StringComparison.Ordinal).ShouldBe(exit == 1);
-        run.Output.ShouldContain("Restored 1, skipped 0 (already in the store; not checked for being older), failed 0.");
-        Directory.GetFiles(_temp).ShouldBeEmpty();
+        run.Exit.ShouldBe(0, run.Error);
+        await AssertBlobAsync("attachments/one", "text/plain", "copied");
+    }
+
+    // The archive of an app with a key folder: its files are copied one by one, whatever passphrase the archive has.
+    [Test]
+    public async Task RestoreBlobs_WhenArchivesHoldNoFiles_ShouldLeaveThemAloneAndSayNothingIsInThem()
+    {
+        var archive = Encrypted("in/database/shiplean-20260302T120000Z-0123abcd-g2.tar.slbk", await ArchiveAsync(withFiles: false), OtherPassphrase);
+        await CopyAsync("attachments/g1", "attachments/one", "copied", Passphrase);
+
+        var folder = await RunAsync(["restore-blobs", "--in", Path.Combine(_dir, "in")]);
+        var file = await RunAsync(["restore-blobs", "--in", archive], OtherPassphrase);
+
+        folder.Exit.ShouldBe(0, folder.Error);
+        folder.Output.ShouldContain("Database backups left alone: 1.");
+        await AssertBlobAsync("attachments/one", "text/plain", "copied");
+        file.Exit.ShouldBe(0, file.Error);
+        file.Output.ShouldContain("This backup holds no files.");
     }
 
     [Test]
@@ -701,7 +744,7 @@ public class BackupCliTests
 
         run.Exit.ShouldBe(2);
         run.Error.ShouldContain("nothing to restore");
-        run.Error.ShouldContain("give that file as --in");
+        run.Error.ShouldContain("give the newest .tar.slbk file as --in");
     }
 
     [Test]
@@ -877,12 +920,13 @@ public class BackupCliTests
 
     private Task<CliRun> RunAsync(
         string[] args, string? passphrase = Passphrase, TextReader? input = null, IBackupCipher? cipher = null,
-        Func<IConfiguration, IBackupFileTarget>? open = null, CancellationToken cancellationToken = default)
+        Func<IConfiguration, IBackupFileTarget>? open = null, FileCopyMode files = FileCopyMode.OneObjectPerFile,
+        CancellationToken cancellationToken = default)
     {
         var configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?> { ["SHIPLEAN_BACKUP_TEMP"] = _temp, [PassphraseKey] = passphrase })
             .Build();
-        var options = new BackupCliOptions(Options, open ?? (_ => _store), "SHIPLEAN_BLOB_*");
+        var options = new BackupCliOptions(Options, open ?? (_ => _store), "SHIPLEAN_BLOB_*", files);
         return RunCoreAsync(args, input ?? TextReader.Null, configuration, options, cipher ?? _cipher, cancellationToken);
     }
 

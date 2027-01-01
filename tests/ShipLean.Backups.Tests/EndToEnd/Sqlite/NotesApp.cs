@@ -114,13 +114,16 @@ public sealed class NotesApp : IAsyncDisposable
         $"{contentType}, {content.Length} bytes, {Convert.ToHexString(SHA256.HashData(content))}";
 
     // The app's command line, as "notes decrypt-backup ..." and "notes restore-blobs ..." run it.
-    public static async Task<CliResult> RunCliAsync(string passphrase, RestoredFiles? target, params string[] args)
+    public static async Task<CliResult> RunCliAsync(string passphrase, RestoredFiles? target, params string[] args) =>
+        await RunCliAsync(FileCopyMode.OneObjectPerFile, passphrase, target, args);
+
+    public static async Task<CliResult> RunCliAsync(FileCopyMode filesMode, string passphrase, RestoredFiles? target, params string[] args)
     {
         var configuration = new ConfigurationBuilder()
             .AddInMemoryCollection([new("NOTES_BACKUP_PASSPHRASE", passphrase)])
             .Build();
         var cli = new BackupCliOptions(
-            Options, _ => target ?? throw new InvalidOperationException("No store."), "NOTES_FILES_*");
+            Options, _ => target ?? throw new InvalidOperationException("No store."), "NOTES_FILES_*", filesMode);
         await using var output = new StringWriter();
         await using var error = new StringWriter();
         var exit = await BackupCli.RunAsync(args, TextReader.Null, output, error, configuration, cli);

@@ -25,7 +25,7 @@ public class RecordedRestoreTests
             : expected.RootElement;
         var bucket = Path.Combine(folder, "bucket");
         var store = new InMemoryBackupFiles(new BackupFileRules(FileCopyMode.OneObjectPerFile));
-        var options = new BackupCliOptions(Options, _ => store, "SHIPLEAN_BLOB_*");
+        var options = new BackupCliOptions(Options, _ => store, "SHIPLEAN_BLOB_*", FileCopyMode.OneObjectPerFile);
         var passphrase = entry.GetProperty("passphrase").GetString()!;
         var configuration = new ConfigurationBuilder().Build();
         var database = entry.GetProperty("database").GetProperty("object").GetString()!;

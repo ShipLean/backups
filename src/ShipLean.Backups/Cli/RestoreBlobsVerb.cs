@@ -7,12 +7,10 @@ namespace ShipLean.Backups.Cli;
 // run without --overwrite after one with it would skip the files the first one didn't get to replace. One instance does
 // one run.
 internal sealed class RestoreBlobsVerb(
-    IBackupCipher cipher, IBackupFileTarget target, BackupTempFiles tempFiles, BackupsOptions options, bool overwrite,
+    IBackupCipher cipher, IBackupFileTarget target, BackupTempFiles tempFiles, BackupsOptions options, FileCopyMode filesMode, bool overwrite,
     TextWriter output, TextWriter error)
 {
     private const string ArchiveSuffix = ".tar" + CliFiles.Suffix;
-
-    private const string ArchiveAdvice = $"An app that keeps its files in the backup itself has them in the newest {ArchiveSuffix} file: give that file as --in.";
 
     // The keys this run has put, each with the version it put.
     private readonly Dictionary<string, string?> _put = new(StringComparer.Ordinal);
@@ -66,9 +64,18 @@ internal sealed class RestoreBlobsVerb(
         // A whole destination may be downloaded, and what its runs stored isn't a file to restore here.
         var names = new BackupObjectNames(options);
         var runs = objects.Where(path => RestoreCopy.IsRun(names, path)).ToList();
+        var newest = RestoreCopy.NewestRun(runs);
+        var holdsArchive = newest?.EndsWith(ArchiveSuffix, StringComparison.Ordinal) ?? true;
+        if (filesMode == FileCopyMode.InRunArchive && holdsArchive)
+        {
+            await error.WriteLineAsync($"{folder}: nothing was restored. This app keeps its files in the backup itself, so give one file as --in: {newest ?? $"the newest {ArchiveSuffix} file"}");
+            return 2;
+        }
+
         if (runs.Count == objects.Count)
         {
-            await error.WriteLineAsync($"{folder}: it holds database backups only, so there was nothing to restore. {ArchiveAdvice}");
+            await error.WriteLineAsync($"{folder}: it holds database backups only, so there was nothing to restore. Download the files too, with their folders.");
+            await error.WriteLineAsync($"If the app kept its files in the backup itself when these were made, give the newest {ArchiveSuffix} file as --in.");
             return 2;
         }
 
@@ -82,31 +89,9 @@ internal sealed class RestoreBlobsVerb(
             await output.WriteLineAsync($"Database backups left alone: {runs.Count}. decrypt-backup gives a database back.");
         }
 
-        // An app may have moved its files into the archive since these copies were made. Then the newest run holds the
-        // files, and success here would hide that they are missing.
-        var filesInArchive = false;
-        if (RestoreCopy.NewestRun(runs) is { } newest && newest.EndsWith(ArchiveSuffix, StringComparison.Ordinal))
-        {
-            await TryAsync(newest, null, async () => filesInArchive = await HoldsFilesAsync(newest, passphrase, cancellationToken));
-        }
-
         await ReportAsync();
         await AdviseAsync();
-        if (filesInArchive)
-        {
-            await error.WriteLineAsync($"{RestoreCopy.NewestRun(runs)}: the newest backup holds files too, and they were not restored. {ArchiveAdvice}");
-        }
-
-        return _failed == 0 && !filesInArchive ? 0 : 1;
-    }
-
-    // False when the archive holds only a database and folders.
-    private async Task<bool> HoldsFilesAsync(string path, string passphrase, CancellationToken cancellationToken)
-    {
-        await using var plain = tempFiles.Create();
-        await DecryptAsync(path, plain, passphrase, cancellationToken);
-        return await new BackupArchiveReader(plain).ReadAsync(cancellationToken)
-            .AnyAsync(entry => entry.Kind == BackupArchiveEntryKind.File, cancellationToken);
+        return _failed == 0 ? 0 : 1;
     }
 
     // Counts and prints what goes wrong with one object, so that the rest still gets its turn.
@@ -196,6 +181,11 @@ internal sealed class RestoreBlobsVerb(
         }
 
         await ReportAsync();
+        if (_restored + _skipped + _failed == 0)
+        {
+            await output.WriteLineAsync("This backup holds no files.");
+        }
+
         await output.WriteLineAsync(
             "The database and any folders in the archive were not restored: decrypt-backup gives them as a .tar file.");
         if (_failed > 0)

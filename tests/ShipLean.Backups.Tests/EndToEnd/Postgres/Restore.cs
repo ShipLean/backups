@@ -37,7 +37,7 @@ public static class Restore
     public static async Task<(int Exit, string Error)> CliAsync(string passphrase, string store, params string[] args)
     {
         var error = new StringWriter();
-        var options = new BackupCliOptions(ConsumerApp.Options, _ => new FolderStore(store), "APP_FILES_*");
+        var options = new BackupCliOptions(ConsumerApp.Options, _ => new FolderStore(store), "APP_FILES_*", FileCopyMode.OneObjectPerFile);
         var exit = await BackupCli.RunAsync(
             args, new StringReader(passphrase + "\n"), TextWriter.Null, error, new ConfigurationBuilder().Build(), options);
         return (exit, error.ToString());

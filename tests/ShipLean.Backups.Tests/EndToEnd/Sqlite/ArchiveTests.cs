@@ -38,7 +38,7 @@ public sealed class ArchiveTests : SqliteEndToEndFixture
 
         var store = new RestoredFiles(disk.Files);
         var restored = await NotesApp.RunCliAsync(
-            NotesSettings.FirstPassphrase, store, "restore-blobs", "--in", Path.Combine(Destination, run.DatabaseObjectKey));
+            FileCopyMode.InRunArchive, NotesSettings.FirstPassphrase, store, "restore-blobs", "--in", Path.Combine(Destination, run.DatabaseObjectKey));
 
         restored.Error.ShouldBeEmpty();
         restored.ExitCode.ShouldBe(0);
