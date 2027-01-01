@@ -63,7 +63,7 @@ internal static class BackupCliRunner
         The passphrase is read from {passphraseKey}, or from one line of standard input.
         restore-blobs puts into the blob store that {options.TargetSettings} select.
         --overwrite replaces files that are in the store already, newer ones included.
-        Download with the destination's folders kept: they tell restore-blobs which copy of a file is the newest.
+        Restore one destination at a time, downloaded with its folders kept: they tell restore-blobs which copy of a file is the newest.
         With several passphrase generations, keep them in one folder and run the same command once for each passphrase.
         """;
 
@@ -87,7 +87,7 @@ internal static class BackupCliRunner
         try
         {
             var tempFiles = new BackupTempFiles(options.Options, configuration, TimeProvider.System);
-            return await new RestoreBlobsVerb(cipher, target, tempFiles, options.Options, arguments.Overwrite, output, error)
+            return await new RestoreBlobsVerb(cipher, target, tempFiles, options.Options, options.FilesMode, arguments.Overwrite, output, error)
                 .RunAsync(arguments.In, passphrase, cancellationToken);
         }
         finally

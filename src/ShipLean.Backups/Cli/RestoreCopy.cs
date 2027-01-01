@@ -19,19 +19,21 @@ internal sealed record RestoreCopy(string Path, string? Key, string? Version, in
         return new RestoreCopy(path, null, null, 0);
     }
 
-    // One of the app's own database dumps, where the destination keeps it. An archive isn't one: it holds files too.
-    // Nor is a file whose own key looks like a dump's.
-    public static bool IsDatabase(BackupObjectNames names, string path)
+    // What a run of the app stored, a dump or an archive, where the destination keeps it. A file whose own key looks like
+    // one isn't.
+    public static bool IsRun(BackupObjectNames names, string path)
     {
         var full = Slashed(path);
         var file = full.LastIndexOf('/') + 1;
         var folder = full.LastIndexOf("/database/", StringComparison.Ordinal) + 1;
         return folder > 0
             && folder + "database/".Length == file
-            && !full.EndsWith($".tar{CliFiles.Suffix}", StringComparison.Ordinal)
             && names.TryParseRun(full[..folder], full, out _)
             && From(path).Key is null;
     }
+
+    // Names of runs start with the product and the time, so the newest sorts last.
+    public static string? NewestRun(IEnumerable<string> runs) => runs.MaxBy(System.IO.Path.GetFileName, StringComparer.Ordinal);
 
     // The newest copy of a key first: a later version, any version before none, then a later generation.
     public static IReadOnlyList<RestoreCopy> NewestFirst(IReadOnlyList<string> paths)
