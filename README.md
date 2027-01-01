@@ -23,7 +23,7 @@ What it doesn't do:
 ## Install
 
 ```sh
-dotnet add package ShipLean.Backups --version 0.1.0-preview.1
+dotnet add package ShipLean.Backups
 ```
 
 `ShipLean.Backups.Testing` holds NUnit tests to run against your own run store and file source.

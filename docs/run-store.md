@@ -233,7 +233,7 @@ WHERE id = @id AND state = 'Queued' AND NOT EXISTS (SELECT 1 FROM backup_runs WH
 The `ShipLean.Backups.Testing` package holds these promises as NUnit tests. Add it to your test project, which also needs `Microsoft.NET.Test.Sdk` and `NUnit3TestAdapter`, derive from `BackupRunStoreContract` (or `QueuedBackupRunStoreContract` for a queued store) and give it an empty store over a real database:
 
 ```sh
-dotnet add package ShipLean.Backups.Testing --version 0.1.0-preview.1
+dotnet add package ShipLean.Backups.Testing
 ```
 
 ```csharp
