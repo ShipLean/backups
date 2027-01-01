@@ -11,7 +11,7 @@ This guide gets you from a backup to a running app on a new server.
 | The passphrase that encrypted the backup | Nothing in the backup can be read. Nobody can recover it for you. |
 | Every older passphrase still used by a file copy | The files copied under that passphrase are lost. |
 | Read access to the bucket or folder | There is nothing to restore. |
-| The app's image, at the version that made the backup or newer | You can't decrypt with the app's commands. [The file format](backup-file-format.md) is public, so someone can still write a reader. |
+| The app's image, at the version that made the backup or newer. If the app has since moved its files into the archive, the version that made the backup | You can't decrypt with the app's commands. [The file format](backup-file-format.md) is public, so someone can still write a reader. |
 | `pg_restore` at least as new as the `pg_dump` that made the backup (Postgres only) | `pg_restore` refuses the file. |
 | The app's environment variables and compose file | They aren't in the backup. Set the app up again by hand. |
 | A new, empty place for later backups: a prefix, bucket or folder | Later backups can silently leave files out (step 9). |
@@ -139,7 +139,7 @@ After any other failure, fix what is printed and run the same command again. Don
 
 A damaged file: download it again and run the command again.
 
-**Files in the archive.** Give `restore-blobs` the archive you took the database from, still encrypted. It refuses the whole folder, and then names the newest archive:
+**Files in the archive.** Give `restore-blobs` the archive you took the database from, still encrypted. When the newest backup is an archive, it refuses the whole folder and names that archive:
 
 ```sh
 docker run --rm --user 1654:1654 -v "$PWD:/work" -v /data/files:/data/files \

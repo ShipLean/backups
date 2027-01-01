@@ -183,7 +183,7 @@ internal sealed class RestoreBlobsVerb(
         await ReportAsync();
         if (_restored + _skipped + _failed == 0)
         {
-            await output.WriteLineAsync("This backup holds no files.");
+            await output.WriteLineAsync("This backup holds no files. If the app copied its files one by one when it was made, restore the whole downloaded folder with the app's version from that time.");
         }
 
         await output.WriteLineAsync(

@@ -15,7 +15,7 @@ public sealed class AppFiles : IBackupFileSource
 {
     private const string Root = "/data/files";
 
-    public BackupFileRules Rules { get; } = new(FileCopyMode.OneObjectPerFile);
+    public BackupFileRules Rules { get; } = new(AppBackups.FilesMode);
 
     public async IAsyncEnumerable<BackupFile> ListAsync([EnumeratorCancellation] CancellationToken cancellationToken)
     {
@@ -63,7 +63,7 @@ The `ShipLean.Backups.Testing` package has `BackupFileSourceContract`, a set of 
 
 | Choice | Options | Pick the second when |
 |---|---|---|
-| `mode` (no default) | `OneObjectPerFile`: each file is its own object, copied once. `InRunArchive`: every run puts the database and all the files in one `.tar` object. | The files are few and small, and you want each backup to stand alone, with the files as they were then. Every run uploads all of them again. |
+| `mode` (no default) | `OneObjectPerFile`: each file is its own object, copied once. `InRunArchive`: every run puts the database and all the files in one `.tar` object. | The files are few and small, and you want each backup to stand alone, with the files as they were then. Every run uploads all of them again. Change it for the restore commands at the same time. |
 | `versioned` | `false`: a key is copied once. `true`: each file carries a version, and a new version is copied again. Then the older copy goes. | A file under the same key can be replaced. Without versions the backup keeps the first copy. |
 | `newPassphrase` | `CopyAgain`: after a passphrase change every file is copied again under the new one. `KeepOldCopies`: a file that has a copy under an older passphrase isn't copied again. | Copying everything again costs too much. The person restoring then needs every old passphrase that is still in use. |
 | `removeUnusedGenerations` | `false`: copies made under old passphrases stay. `true`: after a successful run, they are removed once no kept backup uses that passphrase. Needs `CopyAgain`. | You use `CopyAgain` and don't want the old copies to stay. Nothing is removed while a run had files it couldn't read. |
